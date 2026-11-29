@@ -22,8 +22,8 @@ retrieval (held-out Quilt captions), patch zero-shot (BACH/CRC/MHIST/BreakHis) a
 loss is not comparable over time (its weights depend on the current embeddings), so the unweighted loss is
 logged too.
 
-Model selection: --select combined (default) = mean of TCGA val mean recall and Quilt val mean recall
-(both validation splits, never the benchmarks); or tcga_val / quilt_val / last.
+Model selection: --select quilt_val (default) = Quilt val mean recall; combined = mean of TCGA val mean recall
+and Quilt val mean recall; tcga_val; last. Validation splits only, never the benchmarks.
 
 Example (start from the Quilt projection):
   python train_limit_mix.py \
@@ -58,7 +58,7 @@ from quilt_pairs import QuiltPairs
 from tcga_bags import TCGABags, collate_bags
 from train_limit import (BagSampler, LimitModel, attention_stats, calibration_scores, effective_patches,
                          limit_loss, lr_at, negative_weights, organ_of, set_seed, tau_for_target)
-from train_projection import SUMMARY_COLS, append_summary, patch_summary_cols, zs_flat, arch_retrieval, load_text_encoder, retrieval_metrics, zero_shot
+from train_projection import SUMMARY_COLS, add_zs_all_arg, append_summary, patch_summary_cols, zs_flat, arch_retrieval, load_text_encoder, retrieval_metrics, zero_shot
 from train_slide_text import evaluate, unique_dir
 
 
@@ -106,11 +106,13 @@ def main():
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--warmup-steps", type=int, default=0)
     p.add_argument("--grad-clip", type=float, default=0.0)
-    p.add_argument("--select", choices=["combined", "tcga_val", "quilt_val", "last"], default="combined")
+    p.add_argument("--select", choices=["quilt_val", "combined", "tcga_val", "last"], default="quilt_val",
+                   help="quilt_val (default) = Quilt validation retrieval; combined = mean(TCGA val, Quilt val) recall")
     # monitoring
     p.add_argument("--test-feats", default=None)
     p.add_argument("--txt-model", default=None)
-    p.add_argument("--test-modes", default="resizecrop,resize,tile")
+    p.add_argument("--test-modes", default="resizecrop", help="resizecrop = standard protocol (reported)")
+    add_zs_all_arg(p)
     p.add_argument("--arch-feats", nargs="*", default=[])
     p.add_argument("--no-eval-epoch0", action="store_true")
     # misc
@@ -255,7 +257,7 @@ def main():
                 d = run_dir / "zeroshot" / f"epoch{epoch}"
                 d.mkdir(parents=True, exist_ok=True)
                 prompts = {}
-                zs = zero_shot(pm, encoder, args.test_feats, modes, device, d, prompts)
+                zs = zero_shot(pm, encoder, args.test_feats, modes, device, d, prompts, zs_all=args.zs_all)
                 (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
                 out.update(zs_flat(zs))
             if args.arch_feats:
@@ -287,9 +289,9 @@ def main():
             w.writerows(log_rows)
 
     def summarise(prefix, row):
-        keys = ["mean_recall", "quilt_val_mean_recall", "zs_mean_bal_acc"]
+        keys = ["mean_recall", "quilt_val_mean_recall", "zs_mean"]
         names = {"mean_recall": "tcga_val_recall", "quilt_val_mean_recall": "quilt_val_recall",
-                 "zs_mean_bal_acc": "zs_mean_bal_acc"}
+                 "zs_mean": "zs_mean"}
         return prefix + "  " + "  ".join(f"{names[k]} {row[k]:.4f}" for k in keys if k in row)
 
     # ------------------------------------------------------------ epoch 0
@@ -384,7 +386,7 @@ def main():
                "selected_epoch": best_epoch, "quilt_val_mean_recall": round(ck["val"].get("quilt_val_mean_recall", -1), 4),
                **{f"test_{k}": round(v, 4) for k, v in test_metrics.items()},
                **{k: round(v, 4) for k, v in final_patch.items()}}
-    patch_cols = patch_summary_cols()
+    patch_cols = patch_summary_cols(args.zs_all)
     fields = [k for k in summary if not k.startswith(("zs_", "arch_"))] + patch_cols
     path = Path(args.runs_dir) / "summary_limit_mix.csv"
     append_summary(path, summary, fields)

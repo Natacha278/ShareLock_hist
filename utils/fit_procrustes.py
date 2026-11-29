@@ -265,7 +265,7 @@ def main():
     p.add_argument("--pairs", required=True, help="file from build_quilt_pairs.py")
     p.add_argument("--test-feats", required=True, help="--out-dir of extract_uni2h_test_data.py")
     p.add_argument("--txt-model", required=True, help="text encoder used for --pairs (for the prompts)")
-    p.add_argument("--test-modes", default="resizecrop,resize,tile")
+    p.add_argument("--test-modes", default="resizecrop")
     p.add_argument("--arch-feats", nargs="*", default=[])
     p.add_argument("--method", choices=["orthogonal", "linear", "cca"], default="orthogonal")
     p.add_argument("--direction", choices=["t2i", "i2t"], default="t2i",

@@ -32,7 +32,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "utils"))
 
 from projection import ProjectionModel
 from train_slide_text import unique_dir
-from train_projection import (HUB_METHODS, SUMMARY_COLS, append_summary, zs_summary, arch_retrieval, load_text_encoder,
+from train_projection import (HUB_METHODS, SUMMARY_COLS, add_zs_all_arg, append_summary, patch_summary_cols, zs_summary, arch_retrieval, load_text_encoder,
                               zero_shot)
 
 
@@ -41,8 +41,9 @@ def main():
     p.add_argument("--ckpt", required=True, help="train_projection-format checkpoint (state_dict + model_cfg)")
     p.add_argument("--test-feats", required=True, help="--out-dir of extract_uni2h_test_data.py")
     p.add_argument("--txt-model", required=True, help="local sentence-transformers folder (same encoder as training)")
-    p.add_argument("--test-modes", default="resizecrop,resize,tile",
+    p.add_argument("--test-modes", default="resizecrop",
                    help="image modes for BACH/BreakHis/BRACS (resizecrop = benchmark preprocessing)")
+    add_zs_all_arg(p)
     p.add_argument("--arch-feats", nargs="*", default=[], help="ARCH feature files from extract_arch_features.py")
     p.add_argument("--hub-correction", choices=HUB_METHODS, default="none",
                    help="zero-shot hubness correction; reference = each test set itself (transductive)")
@@ -87,7 +88,7 @@ def main():
     prompt_cache = {}
     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
     with torch.no_grad():
-        zs = zero_shot(model, encoder, args.test_feats, modes, device, out, prompt_cache, hub=hub)
+        zs = zero_shot(model, encoder, args.test_feats, modes, device, out, prompt_cache, hub=hub, zs_all=args.zs_all)
     (out / "prompts.json").write_text(json.dumps(prompt_cache, indent=1))
 
     retr = {}
@@ -103,7 +104,7 @@ def main():
                "depth": cfg.get("depth"), "width": cfg.get("width"), "hub": args.hub_correction,
                **zs_summary(zs),
                **{f"{n}_{k}": round(v, 4) for n, r in retr.items() for k, v in r.items() if "R@" in k}}
-    fields = list(summary)[:6] + SUMMARY_COLS
+    fields = list(summary)[:6] + patch_summary_cols(args.zs_all)
     runs_dir = Path(args.runs_dir) if args.runs_dir else ckpt_path.parent.parent
     path = runs_dir / "summary_eval.csv"
     append_summary(path, summary, fields)

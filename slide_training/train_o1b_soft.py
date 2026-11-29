@@ -65,8 +65,8 @@ import torch.nn.functional as F
 
 from eval_slide_zeroshot import flat as flat_slide_zs
 from eval_slide_zeroshot import slide_zero_shot
-from train_o1b_em import (DecoySampler, build_cache, build_concepts, encode_sentences, fdr_select,
-                          make_epoch_batches, write_concepts)
+from train_o1b_em import (DecoySampler, add_reliability_args, build_cache, build_concepts, encode_sentences,
+                          fdr_select, intra_logits, intra_pool, make_epoch_batches, write_concepts)
 
 import pathlib, sys  # noqa: E401  (shared modules live in ../utils)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "utils"))
@@ -76,7 +76,7 @@ from quilt_pairs import QuiltPairs
 from tcga_bags import TCGABags, split_of
 from train_limit import organ_of, set_seed
 from train_limit_mix import quilt_batches
-from train_projection import (append_summary, arch_retrieval, load_text_encoder, param_groups, patch_summary_cols,
+from train_projection import (add_zs_all_arg, append_summary, arch_retrieval, load_text_encoder, param_groups, patch_summary_cols,
                               retrieval_metrics, zero_shot, zs_flat)
 from train_slide_text import unique_dir
 
@@ -111,9 +111,12 @@ def posterior_weights(st, sd, tau):
 
 
 @torch.no_grad()
-def soft_e_step(zt, cache, counts, slide_sents, slides, sampler, args, device, tau):
-    """Per-sentence soft weights. Returns per-sentence stats and the candidate table (sent, slide, patch, w)."""
-    stats = {k: [] for k in ("sent", "n_cand", "sum_w", "max_w", "s", "k_fdr", "own_max", "auc")}
+def soft_e_step(zt, cache, counts, slide_sents, slides, sampler, args, device, tau, same_sampler=None):
+    """Per-sentence soft weights. Returns per-sentence stats and the candidate table (sent, slide, patch, w).
+    Reliability rules (train_o1b_em.add_reliability_args): same-organ test and cap set w = 0 beyond a rank,
+    drop zeroes broad sentences, weight multiplies the sentence weight by min(1, spec_frac / breadth)."""
+    stats = {k: [] for k in ("sent", "n_cand", "sum_w", "max_w", "s", "k_fdr", "own_max", "auc", "k_same",
+                             "same_avail", "breadth", "spec_w", "neg")}
     cand = {"sent": [], "slide": [], "patch": [], "w": []}
     for i in slides:
         a, b = slide_sents[i]
@@ -130,8 +133,12 @@ def soft_e_step(zt, cache, counts, slide_sents, slides, sampler, args, device, t
             z = torch.zeros(len(T_))
             for k in ("n_cand", "k_fdr"):
                 stats[k].append(z.long())
-            for k in ("sum_w", "max_w", "s"):
+            for k in ("sum_w", "max_w", "s", "breadth"):
                 stats[k].append(z)
+            stats["k_same"].append(z.long())
+            stats["same_avail"].append(z.bool())
+            stats["spec_w"].append(torch.ones(len(T_)))
+            stats["neg"].append(intra_pool(st.argsort(1, descending=True), args))
             stats["auc"].append(torch.full((len(T_),), float("nan")))
             continue
         sd = T_ @ torch.cat([cache[d, :counts[d]] for d in dec]).to(device).float().t()
@@ -144,7 +151,25 @@ def soft_e_step(zt, cache, counts, slide_sents, slides, sampler, args, device, t
             order, w, _ = lfdr_weights(st, sd, args.lfdr_window, args.fdr_plus_one)
         else:
             order, w, q_null = posterior_weights(st, sd, tau)
-        keep = (w > args.min_weight) & (torch.arange(w.shape[1], device=device)[None] < args.max_candidates)
+        N = st.shape[1]
+        breadth = k_fdr.float() / N
+        lim = torch.full_like(k_fdr, N)
+        k_s, avail = torch.full_like(k_fdr, N), False
+        if same_sampler is not None:
+            dec_s = [d for d in same_sampler(i) if counts[d] > 0]
+            if dec_s:
+                sd_s = T_ @ torch.cat([cache[d, :counts[d]] for d in dec_s]).to(device).float().t()
+                _, _, k_s, _ = fdr_select(st, sd_s, args.same_fdr, N, args.fdr_plus_one, "fdr")
+                lim, avail = torch.minimum(lim, k_s), True
+        spec_w = torch.ones(len(T_), device=device)
+        if args.specificity == "cap":
+            lim = lim.clamp(max=max(1, int(args.spec_frac * N)))
+        elif args.specificity == "drop":
+            lim = torch.where(breadth > args.spec_frac, torch.zeros_like(lim), lim)
+        elif args.specificity == "weight":
+            spec_w = (args.spec_frac / breadth.clamp_min(1e-9)).clamp(max=1.0)
+        rank = torch.arange(w.shape[1], device=device)[None]
+        keep = (w > args.min_weight) & (rank < args.max_candidates) & (rank < lim[:, None])
         wk = w * keep
         if args.assign == "posterior":
             s = 1.0 - q_null
@@ -154,6 +179,12 @@ def soft_e_step(zt, cache, counts, slide_sents, slides, sampler, args, device, t
             s = wk.max(1).values
         if args.assign == "soft" and args.sent_weight == "none":
             s = (wk.max(1).values > 0).float()
+        s = s * spec_w
+        stats["k_same"].append(k_s.cpu())
+        stats["same_avail"].append(torch.full((len(T_),), avail))
+        stats["breadth"].append(breadth.cpu())
+        stats["spec_w"].append(spec_w.cpu())
+        stats["neg"].append(intra_pool(order, args))
         stats["n_cand"].append(keep.sum(1).cpu())
         stats["sum_w"].append(wk.sum(1).cpu())
         stats["max_w"].append(wk.max(1).values.cpu())
@@ -183,10 +214,20 @@ def weight_mask(sent_b, key_b, concept, ck_keys, ck_w, keyspace, mode):
     return torch.maximum(M, eye)
 
 
-def soft_pos_nce(logits, M, row_w, logw=None):
-    """sum_a row_w[a] * [logsumexp_b(L_ab (+ log w_ab on non-positives)) - logsumexp_b(L_ab + log M_ab)] / B."""
+def soft_pos_nce(logits, M, row_w, logw=None, extra=None, pos_den="unweighted"):
+    """sum_a row_w[a] * [logsumexp_b(L_ab + log c_ab) - logsumexp_b(L_ab + log M_ab)] / B.
+    Denominator weights c_ab: non-positives 1 (or the LIMIT weight with logw); positives (M_ab > 0) 1 with
+    pos_den="unweighted" -- a partial positive (M < 1) is then pushed away unless it holds a large share of the row's
+    positive mass -- or M_ab with pos_den="weighted": every positive is pulled, in proportion to its weight
+    (gradient M_j e^L_j (1/D - 1/N) <= 0), as in MIL-NCE. extra [B, K]: additional negatives (intra-slide)."""
     pos = M > 0
-    den = logits if logw is None else logits + logw.masked_fill(pos, 0.0)
+    neg_w = logw if logw is not None else torch.zeros_like(logits)
+    if pos_den == "weighted":
+        den = logits + torch.where(pos, torch.log(M.clamp_min(1e-12)), neg_w)
+    else:
+        den = logits + neg_w.masked_fill(pos, 0.0)
+    if extra is not None:
+        den = torch.cat([den, extra], 1)
     num = logits + torch.log(M)                                     # -inf where M = 0 (no gradient through M)
     return (row_w * (torch.logsumexp(den, 1) - torch.logsumexp(num, 1))).sum() / len(row_w)
 
@@ -219,6 +260,7 @@ def main():
     p.add_argument("--min-sent-weight", type=float, default=0.5,
                    help="sentences with s below are soft-NULL (0.5: pure-noise sentences reach it in ~1-5%% of cases)")
     p.add_argument("--fdr", type=float, default=0.1, help="q of the hard rule, only logged for comparison")
+    add_reliability_args(p)
     # M-step
     p.add_argument("--rounds", type=int, default=4, help="EM rounds (one E-step each)")
     p.add_argument("--m-epochs", type=int, default=2, help="passes over the sentences per M-step")
@@ -247,11 +289,14 @@ def main():
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--grad-clip", type=float, default=0.0)
-    p.add_argument("--select", choices=["combined", "val_auc", "quilt_val", "last"], default="combined")
+    p.add_argument("--select", choices=["quilt_val", "combined", "val_auc", "last"], default="quilt_val",
+                   help="quilt_val (default) = Quilt validation retrieval (needs --pairs, also with --quilt-weight 0); "
+                        "combined = mean(val AUC same-organ, Quilt val recall); val_auc; last")
     # monitoring
     p.add_argument("--test-feats", default=None)
     p.add_argument("--txt-model", default=None)
-    p.add_argument("--test-modes", default="resizecrop,resize,tile")
+    p.add_argument("--test-modes", default="resizecrop", help="resizecrop = standard protocol (reported)")
+    add_zs_all_arg(p)
     p.add_argument("--arch-feats", nargs="*", default=[])
     p.add_argument("--no-slide-zs", action="store_true")
     p.add_argument("--slide-zs-ks", default="1,10,50,100,0")
@@ -265,8 +310,11 @@ def main():
     args = p.parse_args()
     if args.test_feats and not args.txt_model:
         raise SystemExit("--test-feats needs --txt-model")
+    args.select_witnesses, args.max_witnesses = "fdr", args.max_candidates        # used by the shared rules
     if args.quilt_weight > 0 and not args.pairs:
         raise SystemExit("--quilt-weight > 0 needs --pairs (or --quilt-weight 0)")
+    if args.select in ("quilt_val", "combined") and not args.pairs:
+        raise SystemExit(f"--select {args.select} needs --pairs (Quilt validation retrieval); or --select val_auc")
 
     set_seed(args.seed)
     rng = np.random.default_rng(args.seed)
@@ -377,15 +425,18 @@ def main():
     theta0 = [q.detach().clone() for q in model.txt_proj.parameters()] if args.l2sp > 0 else None
 
     quilt = quilt_val = q_stream = None
-    if args.quilt_weight > 0:
+    if args.pairs:                                   # Quilt val retrieval (selection) even with --quilt-weight 0
         quilt = QuiltPairs(args.pairs, device=device)
         if quilt.dims != (img_dim, txt_dim):
             raise SystemExit(f"Quilt pairs dims {quilt.dims} != TCGA dims {(img_dim, txt_dim)}")
         if quilt.meta.get("txt_model") and txt_model_name and quilt.meta["txt_model"] != txt_model_name:
             raise SystemExit(f"Quilt captions encoded with {quilt.meta['txt_model']}, reports with {txt_model_name}")
         quilt_val = quilt.retrieval_set("val") if len(quilt.images["val"]) else None
-        args.quilt_batch_size = min(args.quilt_batch_size, len(quilt.images["train"]))
-        q_stream = quilt_batches(quilt, args.quilt_batch_size)
+        if args.select == "quilt_val" and quilt_val is None:
+            raise SystemExit(f"{args.pairs} has no validation images: --select quilt_val is not possible")
+        if args.quilt_weight > 0:
+            args.quilt_batch_size = min(args.quilt_batch_size, len(quilt.images["train"]))
+            q_stream = quilt_batches(quilt, args.quilt_batch_size)
 
     config = {"args": vars(args), "model_cfg": cfg, "temperature": T, "posterior_tau": tau,
               "data": {"n_slides": {k: len(v) for k, v in idx.items()}, "n_sentences": n_sent,
@@ -406,16 +457,22 @@ def main():
     encoder = load_text_encoder(args.txt_model, device) if args.txt_model else None
     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
-    val_samplers = {m: DecoySampler(idx["val"], organs, m, args.n_decoys, args.seed + 1)
-                    for m in ("other-organ", "same-organ")}
+    val_samplers = {m: DecoySampler(idx["val"], organs, m, args.n_decoys, args.seed + 1, bags.projects)
+                    for m in ("other-organ", "same-organ", "same-organ-xproj")}
+    same_mode = {"other-project": "same-organ-xproj", "any": "same-organ"}.get(args.same_decoys)
+    val_same = DecoySampler(idx["val"], organs, same_mode, args.n_same_decoys, args.seed + 6, bags.projects) \
+        if same_mode else None
 
     def val_stats():
         zt = encode_sentences(model, sent_feat)
         out = {}
         for m, smp in val_samplers.items():
             smp.rng = np.random.default_rng(args.seed + 1)                     # same decoys every round
-            e = soft_e_step(zt, cache, counts_l, slide_sents, idx["val"], smp, args, device, tau)
-            tag = "other" if m == "other-organ" else "same"
+            if val_same is not None:
+                val_same.rng = np.random.default_rng(args.seed + 6)
+            e = soft_e_step(zt, cache, counts_l, slide_sents, idx["val"], smp, args, device, tau,
+                            val_same if m == args.decoys else None)
+            tag = {"other-organ": "other", "same-organ": "same", "same-organ-xproj": "xproj"}[m]
             out[f"val_auc_{tag}"] = float(np.nanmean(e["auc"].numpy())) if len(e["auc"]) else float("nan")
             if m == args.decoys and len(e["s"]):
                 live = e["s"] >= args.min_sent_weight
@@ -435,7 +492,7 @@ def main():
                 d = run_dir / "zeroshot" / f"round{tag}"
                 d.mkdir(parents=True, exist_ok=True)
                 prompts = {}
-                zs = zero_shot(model, encoder, args.test_feats, modes, device, d, prompts)
+                zs = zero_shot(model, encoder, args.test_feats, modes, device, d, prompts, zs_all=args.zs_all)
                 (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
                 out.update(zs_flat(zs))
             if args.arch_feats:
@@ -477,8 +534,8 @@ def main():
             w.writerows(log_rows)
 
     def summarise(prefix, row):
-        names = [("val_auc_other", "val AUC other"), ("val_auc_same", "same"), ("val_null_rate", "val soft NULL"),
-                 ("quilt_val_mean_recall", "quilt val R"), ("zs_mean_bal_acc", "patch zs"),
+        names = [("val_auc_other", "val AUC other"), ("val_auc_same", "same"), ("val_auc_xproj", "other-project"), ("val_null_rate", "val soft NULL"),
+                 ("quilt_val_mean_recall", "quilt val R"), ("zs_mean", "patch zs (mean of 7)"),
                  ("slide_zs_val_mean_top10", "slide zs (top10)")]
         return prefix + "  " + "  ".join(f"{n} {row[k]:.4f}" for k, n in names if k in row)
 
@@ -496,6 +553,9 @@ def main():
 
     # ------------------------------------------------------------ EM
     train_sampler = DecoySampler(idx["train"], organs, args.decoys, args.n_decoys, args.seed)
+    train_same = DecoySampler(idx["train"], organs, same_mode, args.n_same_decoys, args.seed + 7, bags.projects) \
+        if same_mode else None
+    sent_slide_t = torch.from_numpy(sent_slide).to(device)
     organ_ids = {o: k for k, o in enumerate(sorted(set(organs)))}
     slide_organ_np = np.array([organ_ids[o] for o in organs], dtype=np.int64)
     slide_organ = torch.from_numpy(slide_organ_np).to(device)
@@ -511,7 +571,7 @@ def main():
         # ---------------- E-step
         t0 = time.time()
         zt = encode_sentences(model, sent_feat)
-        e = soft_e_step(zt, cache, counts_l, slide_sents, idx["train"], train_sampler, args, device, tau)
+        e = soft_e_step(zt, cache, counts_l, slide_sents, idx["train"], train_sampler, args, device, tau, train_same)
         s_all, cand = e["s"], e["cand"]
         live = s_all >= args.min_sent_weight
         torch.save({"cand_sent": cand["sent"], "cand_slide": cand["slide"], "cand_patch": cand["patch"],
@@ -522,13 +582,14 @@ def main():
         with open(run_dir / f"estep_round{rnd}.csv", "w", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["sentence", "slide_id", "project", "n_candidates", "sum_w", "sent_weight", "max_w",
-                        "hard_k_fdr", "best_score", "auc_decoys", "text"])
-            for j, nc, sw, sv, mw, kf, om, au in zip(e["sent"].tolist(), e["n_cand"].tolist(), e["sum_w"].tolist(),
-                                                     s_all.tolist(), e["max_w"].tolist(), e["k_fdr"].tolist(),
-                                                     e["own_max"].tolist(), e["auc"].tolist()):
+                        "hard_k_fdr", "k_same", "breadth", "spec_w", "best_score", "auc_decoys", "text"])
+            for j, nc, sw, sv, mw, kf, ks, br, sp, om, au in zip(
+                    e["sent"].tolist(), e["n_cand"].tolist(), e["sum_w"].tolist(), s_all.tolist(),
+                    e["max_w"].tolist(), e["k_fdr"].tolist(), e["k_same"].tolist(), e["breadth"].tolist(),
+                    e["spec_w"].tolist(), e["own_max"].tolist(), e["auc"].tolist()):
                 si = sent_slide[j]
                 w.writerow([j, bags.slide_ids[si], bags.projects[si], nc, round(sw, 3), round(sv, 3), round(mw, 3),
-                            kf, round(om, 4), round(au, 3), sent_texts[j]])
+                            kf, ks, round(br, 4), round(sp, 3), round(om, 4), round(au, 3), sent_texts[j]])
         k_hard = e["k_fdr"]
         e_row = {"soft_null_rate": float((~live).float().mean()),
                  "sent_weight_mean": float(s_all[live].mean()) if live.any() else 0.0,
@@ -539,10 +600,27 @@ def main():
                  if (k_hard > 0).any() else 0.0,
                  "n_train_sentences": int(live.sum()), "n_candidates": int(len(cand["sent"])),
                  "estep_s": round(time.time() - t0)}
+        live_o = k_hard > 0
+        e_row["breadth_mean"] = float(e["breadth"][live_o].mean()) if live_o.any() else 0.0
+        e_row["broad_frac"] = float((e["breadth"][live_o] > args.spec_frac).float().mean()) if live_o.any() else 0.0
+        if args.specificity == "weight":
+            e_row["spec_weight_mean"] = float(e["spec_w"][live].mean()) if live.any() else 0.0
+        if train_same is not None:
+            av = e["same_avail"].bool()
+            e_row["same_test_frac"] = float(av.float().mean())
+            e_row["same_binding_frac"] = float((av & live_o & (e["k_same"] < k_hard)).float().sum()
+                                               / max(1, int((av & live_o).sum())))
         print(f"\nround {rnd} E-step: {len(s_all):,} sentences, soft NULL {e_row['soft_null_rate']:.1%} "
               f"(hard rule: {e_row['hard_null_rate']:.1%}), sentence weight {e_row['sent_weight_mean']:.2f}, "
               f"expected witnesses {e_row['expected_witnesses_mean']:.1f} (hard k* {e_row['hard_witnesses_mean']:.1f}), "
               f"candidates {e_row['candidates_mean']:.1f}  ({e_row['estep_s']}s)", flush=True)
+        rel = [f"breadth {e_row['breadth_mean']:.1%} (> {args.spec_frac:g}: {e_row['broad_frac']:.1%})"]
+        if "spec_weight_mean" in e_row:
+            rel.append(f"specificity weight {e_row['spec_weight_mean']:.2f}")
+        if "same_test_frac" in e_row:
+            rel.append(f"same-organ test on {e_row['same_test_frac']:.0%} of sentences, binding for "
+                       f"{e_row['same_binding_frac']:.1%}")
+        print("    " + "  |  ".join(rel), flush=True)
         order = torch.argsort(e["sum_w"], descending=True)
         for lab, js in (("most witnesses", order[:3]), ("soft NULL", order[~live[order]][:3])):
             for j in js.tolist():
@@ -566,6 +644,10 @@ def main():
         cum_pad = torch.cat([torch.zeros(1, dtype=torch.float64, device=device), cum])
         sent_w = torch.zeros(len(sent_texts), device=device)
         sent_w[e["sent"].to(device)] = s_all.to(device)
+        neg_pool = None
+        if args.intra_negatives > 0:
+            neg_pool = torch.full((len(sent_texts), e["neg"].shape[1]), -1, dtype=torch.long, device=device)
+            neg_pool[e["sent"].to(device)] = e["neg"].to(device)
         keys = concept_dev[cs] * keyspace + csl * args.cache_patches + cp
         ck_keys, inv = torch.unique(keys, return_inverse=True)                      # sorted
         ck_w = torch.zeros(len(ck_keys), device=device).scatter_reduce(0, inv, cw, "amax", include_self=False)
@@ -595,7 +677,9 @@ def main():
                     if args.weighting:
                         with torch.no_grad():
                             logw = torch.log((1.0 - (z_t @ z_t.t() + 1.0) / 2.0).clamp_min(1e-6))
-                    loss = 0.5 * (soft_pos_nce(logits, M, rw, logw) +
+                    extra = intra_logits(z_t, sb, neg_pool, sent_slide_t, cache, args.intra_negatives, T) \
+                        if neg_pool is not None else None
+                    loss = 0.5 * (soft_pos_nce(logits, M, rw, logw, extra) +
                                   soft_pos_nce(logits.t(), M.t(), rw, None if logw is None else logw.t()))
                     l_q = torch.zeros((), device=device)
                     if q_stream is not None:
@@ -658,15 +742,18 @@ def main():
                "min_weight": args.min_weight, "max_candidates": args.max_candidates,
                "sent_weight": args.sent_weight if args.assign == "soft" else "1-qnull",
                "min_sent_weight": args.min_sent_weight, "positives": args.positives,
+               "specificity": args.specificity if args.specificity == "none" else f"{args.specificity}{args.spec_frac:g}",
+               "same_decoys": args.same_decoys if args.same_decoys == "none" else f"{args.same_decoys}@{args.same_fdr:g}",
+               "intra_negatives": args.intra_negatives,
                "concepts": args.concepts if args.positives == "concept" else "", "weighting": args.weighting,
                "batch_organ": args.batch_organ if args.batch_organ == "mixed" else f"same{args.same_organ_frac:g}",
                "quilt_weight": args.quilt_weight, "l2sp": args.l2sp, "lr": args.lr, "rounds": args.rounds,
                "m_epochs": args.m_epochs, "seed": args.seed, "select": args.select, "selected_round": best_round,
                **{k: round(ck["val"][k], 4) for k in ("val_auc_other", "val_auc_same", "val_null_rate",
-                                                      "val_hard_null_rate", "quilt_val_mean_recall")
+                                                      "val_hard_null_rate", "val_auc_xproj", "quilt_val_mean_recall")
                   if k in ck["val"]},
                **{k: round(v, 4) for k, v in final.items()}}
-    patch_cols = patch_summary_cols()
+    patch_cols = patch_summary_cols(args.zs_all)
     slide_cols = [f"slide_zs_test_{t}_{'mean' if k == 0 else f'top{k}'}" for t in ("lung", "kidney", "brain",
                                                                                     "pancancer", "mean") for k in zs_ks]
     base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", "quilt_val_i", "quilt_val_t"))]

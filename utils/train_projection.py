@@ -4,15 +4,20 @@ Train a projection (ShareLock-style) on precomputed Quilt-1M features, then eval
 classification on BACH, CRC-VAL-HE-7K, MHIST, BreakHis (benign/malignant and 8 subtypes) and
 BRACS (7 subtypes and 3 groups, official test split).
 
-Image modes (--test-modes) for the large-image datasets: resizecrop is the standard benchmark
-preprocessing (eva / THUNDER); resize and tile are kept for comparison.
+Zero-shot results are REPORTED under the standard benchmark protocol (eva / THUNDER), one balanced accuracy
+per dataset: BACH, BRACS (7 classes), BRACS 3-class, BreakHis (benign/malignant) and BreakHis 8 subtypes at
+resizecrop preprocessing, BreakHis restricted to 40X images, CRC and MHIST at native size; zs_mean = mean of
+these seven (written only when all seven were evaluated). MHIST and BRACS use their official test splits for these
+(as THUNDER). With --zs-all they are also evaluated on all their images (standard format only): zs_mhist_all,
+zs_bracs_all, zs_bracs_3class_all, and zs_mean_all = the seven-dataset mean with those full-dataset values. Other image modes (--test-modes resizecrop,resize,tile)
+can still be evaluated: their results are in results.json / the confusion files, not in the logs or summaries.
 
 Everything for one run goes to <runs-dir>/<run-name>/:
   config.json          all arguments + data / environment info
   model_best.pt        projection weights (best epoch on Quilt validation retrieval) + model config
   model_last.pt        weights after the last epoch
   train_log.csv        per-epoch loss, temperature, learning rate, validation retrieval
-  results.json         zero-shot metrics per dataset / image mode, ARCH retrieval, validation retrieval
+  results.json         zero-shot metrics per dataset / image mode (all evaluated), ARCH retrieval, val retrieval
   confusion_<dataset>_<mode>.csv
   prompts.json         the prompts used for every class
 and a one-line summary is appended to <runs-dir>/summary.csv, to compare runs.
@@ -55,15 +60,26 @@ TASKS = {
     "bracs": ("bracs", None),                           # 7 subtypes: N PB UDH FEA ADH DCIS IC
     "bracs_3class": ("bracs", "group"),                 # benign / atypical / malignant
 }
-LARGE_MODES = ["resizecrop", "resize", "tile"]          # modes of the non-224 datasets
-SUMMARY_COLS = [f"{t}/{m}_bal_acc" for t, ms in
-                [("bach", LARGE_MODES), ("crc", ["native"]), ("mhist", ["native"]),
-                 ("breakhis", LARGE_MODES), ("breakhis_subtype", LARGE_MODES),
-                 ("bracs", LARGE_MODES), ("bracs_3class", LARGE_MODES)] for m in ms]
-# BreakHis restricted to 40X images, the setting of eva / THUNDER
-SUMMARY_COLS += [f"{t}/{m}_bal_acc_40X" for t in ("breakhis", "breakhis_subtype") for m in LARGE_MODES]
-SUMMARY_COLS += [f"arch_{s}_{k}" for s in ("pubmed", "books")
-                 for k in ("i2t_R@1", "i2t_R@5", "i2t_R@10", "t2i_R@1", "t2i_R@5", "t2i_R@10")]
+# Standard zero-shot protocol (eva / THUNDER): ONE result per dataset -> (result key, magnification or None).
+# The seven datasets below are the only ones reported in logs / summaries and averaged in zs_mean.
+ZS_STANDARD = {
+    "bach": ("bach/resizecrop", None),
+    "crc": ("crc/native", None),
+    "mhist": ("mhist/native", None),
+    "breakhis": ("breakhis/resizecrop", "40X"),
+    "breakhis_subtype": ("breakhis_subtype/resizecrop", "40X"),
+    "bracs": ("bracs/resizecrop", None),
+    "bracs_3class": ("bracs_3class/resizecrop", None),
+}
+# Datasets with an official train/test partition: the standard result uses the TEST split (as THUNDER). With
+# --zs-all (zero_shot(..., zs_all=True)) they are also evaluated on ALL their images, standard format only ->
+# zs_<d>_all and zs_mean_all = mean of the seven with these full-dataset values (the other four use all images).
+ZS_SPLIT_DATASETS = ("mhist", "bracs", "bracs_3class")
+ZS_COLS = [f"zs_{d}" for d in ZS_STANDARD] + ["zs_mean"]
+ZS_ALL_COLS = [f"zs_{d}_all" for d in ZS_SPLIT_DATASETS] + ["zs_mean_all"]     # only with --zs-all
+ARCH_COLS = [f"arch_{s}_{k}" for s in ("pubmed", "books")
+             for k in ("i2t_R@1", "i2t_R@5", "i2t_R@10", "t2i_R@1", "t2i_R@5", "t2i_R@10")]
+SUMMARY_COLS = ZS_COLS + ARCH_COLS                     # fixed summary columns of every script (+ ZS_ALL_COLS with --zs-all)
 
 
 # ----------------------------------------------------------------------------- utils
@@ -150,58 +166,68 @@ def test_files(test_dir, dataset, modes):
 
 
 def eval_split(dataset, meta):
-    """Which images to evaluate: MHIST and BRACS use their official test partitions (977 and 570
-    images, as in THUNDER), the others all images."""
+    """Which images form the standard result: MHIST and BRACS use their official test partitions (977 and 570
+    images, as in THUNDER), the others all images. zero_shot(..., zs_all=True) also evaluates the full MHIST /
+    BRACS datasets in the standard format (results '<ds>/<mode>@all')."""
     if (dataset == "mhist" or dataset.startswith("bracs")) and meta is not None and "split" in meta.columns:
         return torch.tensor((meta["split"].astype(str).str.lower() == "test").values)
     return None
 
 
-def zs_summary(zs):
-    """Summary-row entries for zero-shot results: <task>/<mode>_bal_acc, plus _bal_acc_40X for
-    BreakHis."""
+def zs_standard(zs):
+    """Zero-shot results of zero_shot() -> {'zs_<dataset>': balanced accuracy} under the standard protocol
+    (ZS_STANDARD) and 'zs_mean' over the seven datasets, written only when all seven are present."""
     out = {}
-    for k, v in zs.items():
-        out[f"{k}_bal_acc"] = round(v["balanced_acc"], 4)
-        by_mag = v.get("balanced_acc_by_magnification", {})
-        if "40X" in by_mag:
-            out[f"{k}_bal_acc_40X"] = round(by_mag["40X"], 4)
+    for d, (key, mag) in ZS_STANDARD.items():
+        r = zs.get(key)
+        if r is None:
+            continue
+        v = r.get("balanced_acc_by_magnification", {}).get(mag) if mag else r["balanced_acc"]
+        if v is not None:
+            out[f"zs_{d}"] = float(v)
+    if len(out) == len(ZS_STANDARD):
+        out["zs_mean"] = float(np.mean([out[f"zs_{d}"] for d in ZS_STANDARD]))
+    full = {}
+    for d in ZS_SPLIT_DATASETS:
+        r = zs.get(ZS_STANDARD[d][0] + "@all")
+        if r is not None:
+            out[f"zs_{d}_all"] = full[d] = float(r["balanced_acc"])
+    if "zs_mean" in out and len(full) == len(ZS_SPLIT_DATASETS):
+        out["zs_mean_all"] = float(np.mean([full.get(d, out[f"zs_{d}"]) for d in ZS_STANDARD]))
     return out
-
-
-# Averages of zero-shot balanced accuracy, each over a FIXED set of results (written only when all
-# of them were evaluated), so the means of different runs are comparable.
-ZS_MEANS = {
-    # the 8 results evaluated before resizecrop and BRACS existed: comparable with older runs
-    "zs_mean_bal_acc": ["bach/resize", "bach/tile", "crc/native", "mhist/native", "breakhis/resize",
-                        "breakhis/tile", "breakhis_subtype/resize", "breakhis_subtype/tile"],
-    # standard benchmark protocol: resizecrop preprocessing, every task once
-    "zs_mean_std_bal_acc": ["bach/resizecrop", "crc/native", "mhist/native", "breakhis/resizecrop",
-                            "breakhis_subtype/resizecrop", "bracs/resizecrop", "bracs_3class/resizecrop"],
-}
 
 
 def zs_flat(zs):
-    """Flat zero-shot metrics for training logs: zs_<task>/<mode>, zs_<task>/<mode>_40X (BreakHis)
-    and the fixed-set means of ZS_MEANS."""
-    out = {}
-    for k, v in zs.items():
-        out[f"zs_{k}"] = v["balanced_acc"]
-        by_mag = v.get("balanced_acc_by_magnification", {})
-        if "40X" in by_mag:
-            out[f"zs_{k}_40X"] = by_mag["40X"]
-    for name, keys in ZS_MEANS.items():
-        vals = [out.get(f"zs_{k}") for k in keys]
-        if all(x is not None for x in vals):
-            out[name] = float(np.mean(vals))
-    return out
+    """Zero-shot metrics for training logs (standard protocol, one per dataset + zs_mean)."""
+    return zs_standard(zs)
 
 
-def patch_summary_cols():
-    """Fixed summary columns for scripts that log zero-shot results as zs_<task>/<mode>."""
-    cols = ["zs_" + c[:-len("_bal_acc")] for c in SUMMARY_COLS if c.endswith("_bal_acc")]
-    cols += ["zs_" + c.replace("_bal_acc", "") for c in SUMMARY_COLS if c.endswith("_bal_acc_40X")]
-    return cols + list(ZS_MEANS) + [c for c in SUMMARY_COLS if c.startswith("arch_")]
+def zs_summary(zs):
+    """Zero-shot entries of a summary row (standard protocol, rounded)."""
+    return {k: round(v, 4) for k, v in zs_standard(zs).items()}
+
+
+def zs_line(zs):
+    """One readable line: the standard result of each dataset and the mean."""
+    st = zs_standard(zs)
+    parts = [f"{d} {st[f'zs_{d}']:.4f}" if f"zs_{d}" in st else f"{d} -" for d in ZS_STANDARD]
+    mean = f"mean {st['zs_mean']:.4f}" if "zs_mean" in st else "mean - (not all 7 datasets evaluated)"
+    line = "  ".join(parts) + "  |  " + mean
+    if "zs_mean_all" in st:
+        line += ("  ||  full datasets: " + "  ".join(f"{d} {st[f'zs_{d}_all']:.4f}" for d in ZS_SPLIT_DATASETS)
+                 + f"  |  mean {st['zs_mean_all']:.4f}")
+    return line
+
+
+def patch_summary_cols(zs_all=False):
+    """Fixed zero-shot + ARCH summary columns (same in every script); zs_all adds the full-dataset columns."""
+    return ZS_COLS + (ZS_ALL_COLS if zs_all else []) + ARCH_COLS
+
+
+def add_zs_all_arg(p):
+    p.add_argument("--zs-all", action="store_true",
+                   help="also evaluate zero-shot on ALL images of MHIST / BRACS (standard format only; default: their "
+                        "official test splits) -> zs_mhist_all, zs_bracs_all, zs_bracs_3class_all, zs_mean_all")
 
 
 def append_summary(summ_path, summary, fields):
@@ -209,6 +235,7 @@ def append_summary(summ_path, summary, fields):
     resizecrop / BRACS were added), it is rewritten once with the new header so every row stays
     aligned; columns a run did not have are left empty, old columns not in `fields` are kept."""
     summ_path = Path(summ_path)
+    summ_path.parent.mkdir(parents=True, exist_ok=True)
     if summ_path.exists():
         with open(summ_path, newline="") as fh:
             reader = csv.DictReader(fh)
@@ -268,9 +295,11 @@ def quilt_reference(model, data, n=50_000, seed=0, batch=16384):
 
 
 @torch.no_grad()
-def zero_shot(model, encoder, test_dir, modes, device, run_dir, prompt_cache, hub=None):
+def zero_shot(model, encoder, test_dir, modes, device, run_dir, prompt_cache, hub=None, batch_size=4096, zs_all=False):
     """hub: None, or {"method": "csls"|"mean", "k": int, "ref": encoded reference images or None}.
-    ref None uses the evaluated test images themselves (transductive, no labels)."""
+    ref None uses the evaluated images themselves (transductive, no labels). Images are encoded in batches of
+    batch_size. Datasets with an official split (MHIST, BRACS) are scored on their test split ('<ds>/<mode>', the
+    standard result) and, with zs_all, also on all their images in the standard format ('<ds>/<mode>@all')."""
     import pandas as pd
     from sklearn.metrics import confusion_matrix, f1_score
     model.eval()
@@ -302,43 +331,53 @@ def zero_shot(model, encoder, test_dir, modes, device, run_dir, prompt_cache, hu
             if meta is not None and len(meta) != len(feats):
                 raise SystemExit(f"[{ds}] {meta_csv} has {len(meta)} rows but {f.name} has {len(feats)}")
             mag = meta["magnification"].values if meta is not None and "magnification" in meta else None
-            keep = eval_split(ds, meta)
-            if keep is not None:
-                feats, y_str = feats[keep], y_str[keep.numpy()]
-                mag = mag[keep.numpy()] if mag is not None else None
             unknown = set(y_str) - set(labels)
             if unknown:
                 raise SystemExit(f"[{ds}] labels {unknown} have no prompts in zeroshot_prompts.py")
-            y = np.array([labels.index(l) for l in y_str])
-            z = model.encode_image(feats.to(device))
-            scores = z @ cls.t()
-            if hub and hub.get("method", "none") != "none":
-                ref = z if hub.get("ref") is None else hub["ref"]
-                scores = scores - hub_penalty(ref, cls, hub["method"], hub.get("k", 100))[None]
-            pred = scores.argmax(1).cpu().numpy()
-
-            r = {
-                "n": int(len(y)),
-                "balanced_acc": balanced_acc(y, pred),
-                "acc": float((pred == y).mean()),
-                "weighted_f1": float(f1_score(y, pred, average="weighted")),
-                "per_class_recall": {labels[c]: float((pred[y == c] == c).mean()) for c in range(len(labels))
-                                     if (y == c).any()},
-            }
-            if mag is not None:                      # BreakHis: 40X / 100X / 200X / 400X
-                r["balanced_acc_by_magnification"] = {
-                    f"{m}X": balanced_acc(y[mag == m], pred[mag == m]) for m in sorted(set(mag))}
-            results[f"{ds}/{mode}"] = r
-            cm = confusion_matrix(y, pred, labels=range(len(labels)))
-            with open(run_dir / f"confusion_{ds}_{mode}.csv", "w", newline="") as fh:
-                w = csv.writer(fh)
-                w.writerow(["true\\pred"] + labels)
-                for lab, row in zip(labels, cm):
-                    w.writerow([lab] + row.tolist())
-            print(f"  {ds:16s} {mode:10s} n={r['n']:5d}  bal_acc {r['balanced_acc']:.4f}  "
-                  f"acc {r['acc']:.4f}  wF1 {r['weighted_f1']:.4f}"
-                  + ("  by mag " + " ".join(f"{k}:{v:.3f}" for k, v in r["balanced_acc_by_magnification"].items())
-                     if "balanced_acc_by_magnification" in r else ""))
+            y_all = np.array([labels.index(l) for l in y_str])
+            with torch.no_grad():                                          # all images, in batches
+                z_all = torch.cat([model.encode_image(feats[i:i + batch_size].to(device))
+                                   for i in range(0, len(feats), batch_size)])
+            keep = eval_split(ds, meta)
+            subsets = [("", None if keep is None else keep.numpy())]
+            if zs_all and keep is not None and ds in ZS_SPLIT_DATASETS and mode in ("native", "resizecrop"):
+                subsets.append(("@all", None))                             # full dataset, standard format only
+            for suffix, sel in subsets:
+                z = z_all if sel is None else z_all[torch.from_numpy(sel).to(z_all.device)]
+                y = y_all if sel is None else y_all[sel]
+                m_ = None if mag is None else (mag if sel is None else mag[sel])
+                scores = z @ cls.t()
+                if hub and hub.get("method", "none") != "none":
+                    ref = z if hub.get("ref") is None else hub["ref"]
+                    scores = scores - hub_penalty(ref, cls, hub["method"], hub.get("k", 100))[None]
+                pred = scores.argmax(1).cpu().numpy()
+                r = {
+                    "n": int(len(y)),
+                    "balanced_acc": balanced_acc(y, pred),
+                    "acc": float((pred == y).mean()),
+                    "weighted_f1": float(f1_score(y, pred, average="weighted")),
+                    "per_class_recall": {labels[c]: float((pred[y == c] == c).mean()) for c in range(len(labels))
+                                         if (y == c).any()},
+                }
+                if m_ is not None:                       # BreakHis: 40X / 100X / 200X / 400X
+                    r["balanced_acc_by_magnification"] = {
+                        f"{m}X": balanced_acc(y[m_ == m], pred[m_ == m]) for m in sorted(set(m_))}
+                results[f"{ds}/{mode}{suffix}"] = r
+                cm = confusion_matrix(y, pred, labels=range(len(labels)))
+                with open(run_dir / f"confusion_{ds}_{mode}{suffix.replace('@', '_')}.csv", "w", newline="") as fh:
+                    w = csv.writer(fh)
+                    w.writerow(["true\\pred"] + labels)
+                    for lab, row in zip(labels, cm):
+                        w.writerow([lab] + row.tolist())
+                tag = mode + (" (all)" if suffix else "")
+                print(f"  {ds:16s} {tag:16s} n={r['n']:5d}  bal_acc {r['balanced_acc']:.4f}  "
+                      f"acc {r['acc']:.4f}  wF1 {r['weighted_f1']:.4f}"
+                      + ("  by mag " + " ".join(f"{k}:{v:.3f}" for k, v in r["balanced_acc_by_magnification"].items())
+                         if "balanced_acc_by_magnification" in r else ""))
+    if results:
+        print(f"  standard protocol: {zs_line(results)}")
+        if not any(k.endswith("/resizecrop") for k in results):
+            print("  (no resizecrop results: add resizecrop to --test-modes for the standard protocol)")
     return results
 
 
@@ -350,8 +389,10 @@ def main():
     p.add_argument("--test-feats", required=True, help="--out-dir of extract_uni2h_test_data.py")
     p.add_argument("--txt-model", required=True,
                    help="local sentence-transformers folder of the text encoder used for --pairs")
-    p.add_argument("--test-modes", default="resizecrop,resize,tile",
-                   help="image modes for BACH/BreakHis/BRACS (resizecrop = benchmark preprocessing)")
+    p.add_argument("--test-modes", default="resizecrop",
+                   help="image modes for BACH/BreakHis/BRACS; resizecrop = standard protocol (the only one "
+                        "reported); add resize,tile to also evaluate those (results.json only)")
+    add_zs_all_arg(p)
     p.add_argument("--arch-feats", nargs="*", default=[],
                    help="ARCH feature files from extract_arch_features.py (cross-modal retrieval)")
     # model
@@ -477,7 +518,7 @@ def main():
     encoder = load_text_encoder(args.txt_model, device)
     prompt_cache = {}
     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
-    zs = zero_shot(model, encoder, args.test_feats, modes, device, run_dir, prompt_cache, hub=hub)
+    zs = zero_shot(model, encoder, args.test_feats, modes, device, run_dir, prompt_cache, hub=hub, zs_all=args.zs_all)
     (run_dir / "prompts.json").write_text(json.dumps(prompt_cache, indent=1))
 
     retr = {}
@@ -497,7 +538,7 @@ def main():
                "val_mean_recall": round(best, 4),
                **zs_summary(zs),
                **{f"{n}_{k}": round(v, 4) for n, r in retr.items() for k, v in r.items() if "R@" in k}}
-    fields = list(summary)[:11] + SUMMARY_COLS    # fixed columns, so rows of all runs line up
+    fields = list(summary)[:11] + patch_summary_cols(args.zs_all)    # fixed columns, so rows of all runs line up
     summ_path = Path(args.runs_dir) / "summary.csv"
     append_summary(summ_path, summary, fields)
     print(f"\nsaved run to {run_dir}  (summary appended to {summ_path})")

@@ -6,3 +6,7 @@ sb_*
 __pycache__/
 *.pyc
 logs/
+temp.py
+start.md
+commands*
+results/

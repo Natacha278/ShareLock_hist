@@ -33,8 +33,10 @@ Ablation switches (paper Table 4 analogues): --negatives random, --no-weighting,
 --attn-score cos.
 
 Patch-level zero-shot and ARCH retrieval are evaluated before training (epoch 0 = the initial model,
-e.g. the Quilt projection) and after every epoch; they are monitoring only. Model selection uses the
-TCGA validation split (--select val_recall, default) or the last epoch -- never the benchmarks.
+e.g. the Quilt projection) and after every epoch; they are monitoring only. Model selection: with --pairs,
+Quilt validation retrieval (--select quilt_val, the default then: held-out Quilt captions, measured with the
+text MLP; Quilt is NOT trained on here); without --pairs, the TCGA validation split (--select val_recall);
+or the last epoch -- never the benchmarks.
 
 Outputs in <runs-dir>/<run-name>_MMDD-HHMM/:
   config.json, train_log.csv (loss, val retrieval, zero-shot balanced accuracies, ARCH R@k per epoch),
@@ -75,7 +77,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "utils"))
 
 from projection import MLP, ProjectionModel
 from tcga_bags import TCGABags, collate_bags
-from train_projection import SUMMARY_COLS, append_summary, patch_summary_cols, zs_flat, arch_retrieval, load_text_encoder, zero_shot
+from train_projection import SUMMARY_COLS, add_zs_all_arg, append_summary, patch_summary_cols, zs_flat, arch_retrieval, load_text_encoder, retrieval_metrics, zero_shot
+from quilt_pairs import QuiltPairs
 from train_slide_text import evaluate, unique_dir
 
 # TCGA project -> organ (several projects share an organ: those are the hardest negatives)
@@ -329,11 +332,16 @@ def main():
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--warmup-steps", type=int, default=0)
     p.add_argument("--grad-clip", type=float, default=0.0, help="0 = off (not in the paper)")
-    p.add_argument("--select", choices=["val_recall", "last"], default="val_recall")
+    p.add_argument("--select", choices=["quilt_val", "val_recall", "last"], default=None,
+                   help="quilt_val = Quilt validation retrieval (needs --pairs; default when --pairs is given), "
+                        "val_recall = TCGA validation retrieval (default without --pairs), last")
+    p.add_argument("--pairs", default=None,
+                   help="Quilt pairs file: its validation split is used for model selection (not for training)")
     # patch-level monitoring
     p.add_argument("--test-feats", default=None, help="--out-dir of extract_uni2h_test_data.py (zero-shot each epoch)")
     p.add_argument("--txt-model", default=None, help="local sentence-transformers folder (needed with --test-feats)")
-    p.add_argument("--test-modes", default="resizecrop,resize,tile")
+    p.add_argument("--test-modes", default="resizecrop", help="resizecrop = standard protocol (reported)")
+    add_zs_all_arg(p)
     p.add_argument("--arch-feats", nargs="*", default=[])
     p.add_argument("--no-eval-epoch0", action="store_true", help="skip the evaluation of the initial model")
     # misc
@@ -437,11 +445,41 @@ def main():
     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
     txt_model_name = train.txt_model
 
+    if args.select is None:
+        args.select = "quilt_val" if args.pairs else "val_recall"
+    if args.select == "quilt_val" and not args.pairs:
+        raise SystemExit("--select quilt_val needs --pairs")
+    quilt_val = None
+    if args.pairs:
+        q = QuiltPairs(args.pairs, device=device)
+        if q.dims != (img_dim, txt_dim):
+            raise SystemExit(f"Quilt pairs dims {q.dims} != TCGA dims {(img_dim, txt_dim)}")
+        if q.meta.get("txt_model") and txt_model_name and q.meta["txt_model"] != txt_model_name:
+            raise SystemExit(f"Quilt captions encoded with {q.meta['txt_model']}, reports with {txt_model_name}")
+        quilt_val = q.retrieval_set("val") if len(q.images["val"]) else None
+        if quilt_val is None:
+            raise SystemExit(f"{args.pairs} has no validation images")
+        del q
+    print(f"model selection: {args.select}", flush=True)
+
     def projection():
         sd, pcfg = model.projection_checkpoint(img_dim, txt_dim, cfg)
         pm = ProjectionModel(**pcfg).to(device).eval()
         pm.load_state_dict(sd)
         return pm, sd, pcfg
+
+    def quilt_val_metrics():
+        if quilt_val is None:
+            return {}
+        pm, _, _ = projection()
+        with torch.no_grad():
+            r = retrieval_metrics(pm, *quilt_val)
+        return {f"quilt_val_{k}": v for k, v in r.items()}
+
+    def score(row):
+        if args.select == "quilt_val":
+            return row.get("quilt_val_mean_recall", -1.0)
+        return row.get("mean_recall", -1.0)
 
     def patch_eval(epoch):
         out = {}
@@ -453,7 +491,7 @@ def main():
                 d = run_dir / "zeroshot" / f"epoch{epoch}"
                 d.mkdir(parents=True, exist_ok=True)
                 prompts = {}
-                zs = zero_shot(pm, encoder, args.test_feats, modes, device, d, prompts)
+                zs = zero_shot(pm, encoder, args.test_feats, modes, device, d, prompts, zs_all=args.zs_all)
                 (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
                 out.update(zs_flat(zs))
             if args.arch_feats:
@@ -482,18 +520,18 @@ def main():
             w.writerows(log_rows)
 
     def summarise(prefix, row):
-        keys = ["t2i_R@1", "i2t_R@1", "mean_recall", "zs_mean_bal_acc"]
+        keys = ["t2i_R@1", "i2t_R@1", "mean_recall", "quilt_val_mean_recall", "zs_mean"]
         return prefix + "  " + "  ".join(f"{k} {row[k]:.4f}" for k in keys if k in row)
 
     # ------------------------------------------------------------ epoch 0 = initial model
     best, best_epoch = -1.0, 0
     if not args.no_eval_epoch0:
         print("\nepoch 0 (initial model):", flush=True)
-        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **patch_eval(0)}
+        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0)}
         write_log(row)
         print(summarise("epoch   0", row), flush=True)
-        if args.select == "val_recall":
-            best = row.get("mean_recall", -1.0)
+        if args.select != "last":
+            best = score(row)
             save(run_dir / "model_best.pt", 0, row)
 
     # ------------------------------------------------------------ train
@@ -539,11 +577,11 @@ def main():
         row = {"epoch": epoch, "loss": float(np.mean(losses)), "neg_weight_mean": float(np.mean(wmeans)),
                "lr": opt.param_groups[0]["lr"],
                "epoch_s": round(time.time() - t_ep), "data_wait_s": round(t_data),
-               **evaluate(model, val, device, args.num_workers), **patch_eval(epoch)}
+               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch)}
         write_log(row)
         print(summarise(f"epoch {epoch:3d}  loss {row['loss']:.4f}  time {row['epoch_s']}s", row), flush=True)
-        if args.select == "last" or row.get("mean_recall", -1.0) > best:
-            best, best_epoch = row.get("mean_recall", -1.0), epoch
+        if args.select == "last" or score(row) > best:
+            best, best_epoch = score(row), epoch
             save(run_dir / "model_best.pt", epoch, row)
     save(run_dir / "model_last.pt", args.epochs, row)
 
@@ -565,9 +603,12 @@ def main():
                "negatives": args.negatives, "K": K, "weighted": not args.no_weighting, "loss": args.loss,
                "attn_score": args.attn_score, "tau_attn": round(cfg["attn_temperature"], 5), "lr": args.lr,
                "epochs": args.epochs, "bags_per_step": args.bags_per_step, "seed": args.seed,
-               "selected_epoch": best_epoch, **{f"test_{k}": round(v, 4) for k, v in test_metrics.items()},
+               "select": args.select, "selected_epoch": best_epoch,
+               **({"quilt_val_mean_recall": round(ck["val"]["quilt_val_mean_recall"], 4)}
+                  if "quilt_val_mean_recall" in ck["val"] else {}),
+               **{f"test_{k}": round(v, 4) for k, v in test_metrics.items()},
                **{k: round(v, 4) for k, v in final_patch.items()}}
-    patch_cols = patch_summary_cols()
+    patch_cols = patch_summary_cols(args.zs_all)
     fields = [k for k in summary if not k.startswith(("zs_", "arch_"))] + patch_cols   # fixed columns across runs
     path = Path(args.runs_dir) / "summary_limit.csv"
     append_summary(path, summary, fields)
