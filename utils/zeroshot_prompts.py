@@ -108,6 +108,15 @@ CLASSES = {
         "malignant": ["malignant breast tumor", "breast carcinoma", "breast cancer",
                       "ductal carcinoma in situ or invasive breast carcinoma"],
     },
+    # CAMELYON16 whole slides (sentinel lymph nodes of breast cancer patients), binary. Keep the order normal, tumor:
+    # class 1 = tumor is the probability the binary ROC AUC scores. The normal class is described positively, with
+    # no negation ("lymph node without metastasis" embeds close to "lymph node metastasis" in most text encoders).
+    "camelyon16": {
+        "normal": ["normal lymph node", "normal lymph node tissue", "benign lymph node",
+                   "benign lymphoid tissue"],
+        "tumor":  ["metastatic breast carcinoma in a lymph node", "lymph node metastasis",
+                   "metastatic carcinoma", "breast cancer metastasis"],
+    },
 }
 
 

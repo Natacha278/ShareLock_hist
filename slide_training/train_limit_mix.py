@@ -20,7 +20,7 @@ The text MLP is shared: it is the only trainable part (plus nothing else -- temp
 Monitoring each epoch (and epoch 0 = initial model): TCGA val retrieval (attention scoring), Quilt val
 retrieval (held-out Quilt captions), patch zero-shot (BACH/CRC/MHIST/BreakHis), ARCH and, with
 --bracs-features-dir, BRACS WSI zero-shot (CONCH top-j protocol + LIMIT attention protocol, eval_slide_zeroshot.py,
-bracs_zs/epoch<e>/). The weighted LIMIT
+bracs_zs/epoch<e>/) and, with --c16-features-dir, CAMELYON16 zero-shot (c16_zs/epoch<e>/). The weighted LIMIT
 loss is not comparable over time (its weights depend on the current embeddings), so the unweighted loss is
 logged too.
 
@@ -62,7 +62,8 @@ from train_limit import (BagSampler, LimitModel, attention_stats, calibration_sc
                          limit_loss, lr_at, negative_weights, organ_of, set_seed, tau_for_target)
 from train_projection import SUMMARY_COLS, add_zs_all_arg, append_summary, patch_summary_cols, zs_flat, arch_retrieval, load_text_encoder, retrieval_metrics, zero_shot
 from train_slide_text import evaluate, unique_dir
-from eval_slide_zeroshot import add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs, load_bracs
+from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, wsi_by_cohort, wsi_requested,
+                                 wsi_summary_columns, wsi_zero_shot)
 
 
 def quilt_batches(data, batch_size):
@@ -126,11 +127,11 @@ def main():
     p.add_argument("--allow-cpu", action="store_true")
     p.add_argument("--runs-dir", default="runs_limit")
     p.add_argument("--run-name", default=None)
-    add_bracs_args(p)
-    p.add_argument("--slide-zs-ks", default="1,5,10,50,100", help="BRACS zero-shot top-j pooling (CONCH protocol)")
+    add_wsi_args(p)
+    p.add_argument("--slide-zs-ks", default="1,5,10,50,100", help="BRACS / CAMELYON16 zero-shot top-j pooling (CONCH protocol)")
     args = p.parse_args()
-    if args.bracs_features_dir and not args.txt_model:
-        raise SystemExit("--bracs-features-dir needs --txt-model (to encode the zero-shot prompts)")
+    if wsi_requested(args) and not args.txt_model:
+        raise SystemExit("--bracs-features-dir / --c16-features-dir need --txt-model (to encode the zero-shot prompts)")
     if args.test_feats and not args.txt_model:
         raise SystemExit("--test-feats needs --txt-model")
 
@@ -235,10 +236,9 @@ def main():
           f"Quilt: weight {args.quilt_weight}, batch {args.quilt_batch_size}, T {quilt_T:.4f}", flush=True)
 
     # ------------------------------------------------------------ monitoring
-    encoder = load_text_encoder(args.txt_model, device) if (args.test_feats or args.bracs_features_dir) else None
+    encoder = load_text_encoder(args.txt_model, device) if (args.test_feats or wsi_requested(args)) else None
     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
-    bracs_tasks = bracs_tasks_of(args)
-    bracs = load_bracs(args)
+    cohorts = load_wsi_cohorts(args)                     # BRACS / CAMELYON16 (external WSI zero-shot)
     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
 
     def projection():
@@ -279,21 +279,18 @@ def main():
         t, q = row.get("mean_recall", -1.0), row.get("quilt_val_mean_recall", -1.0)
         return {"tcga_val": t, "quilt_val": q, "combined": 0.5 * (t + q), "last": 0.0}[args.select]
 
-    def bracs_eval(epoch):
-        """BRACS WSI zero-shot, CONCH protocol (text projection) + LIMIT protocol (class prompts as attention
-        queries, this run's tau_attn), eval_slide_zeroshot.py; monitoring only, never model selection."""
-        if bracs is None:
+    def wsi_eval(epoch):
+        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (text projection) + LIMIT protocol
+        (class prompts as attention queries, this run's tau_attn), eval_slide_zeroshot.py; outputs in
+        bracs_zs/epoch<e>/, c16_zs/epoch<e>/; monitoring only, never model selection."""
+        if not cohorts:
             return {}
         pm, _, _ = projection()
-        d = run_dir / "bracs_zs" / f"epoch{epoch}"
-        d.mkdir(parents=True, exist_ok=True)
-        prompts, was_training = {}, model.training
-        res = bracs_zero_shot(pm, encoder, bracs, zs_ks, d, bracs_tasks, prompts, limit_model=model,
-                              limit_prefix=args.limit_prefix == "tissue")
+        was_training = model.training
+        out = wsi_zero_shot(cohorts, pm, encoder, zs_ks, run_dir, f"epoch{epoch}", limit_model=model,
+                            limit_prefix=args.limit_prefix == "tissue")
         model.train(was_training)
-        (d / "results.json").write_text(json.dumps(res, indent=2))
-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
-        return flat_bracs(res)
+        return out
 
     def save(path, epoch, metrics):
         torch.save({"state_dict": model.state_dict(), "model_cfg": cfg, "epoch": epoch, "val": metrics,
@@ -315,17 +312,19 @@ def main():
             w.writerows(log_rows)
 
     def summarise(prefix, row):
-        keys = ["mean_recall", "quilt_val_mean_recall", "zs_mean", "bracs_zs_7class_top10", "bracs_zs_7class_limit"]
+        keys = ["mean_recall", "quilt_val_mean_recall", "zs_mean", "bracs_zs_7class_top10", "bracs_zs_7class_limit",
+                "c16_zs_tumor_top10_auc", "c16_zs_tumor_limit_auc"]
         names = {"mean_recall": "tcga_val_recall", "quilt_val_mean_recall": "quilt_val_recall",
                  "zs_mean": "zs_mean", "bracs_zs_7class_top10": "BRACS-7 top10",
-                 "bracs_zs_7class_limit": "BRACS-7 limit"}
+                 "bracs_zs_7class_limit": "BRACS-7 limit", "c16_zs_tumor_top10_auc": "C16 AUC top10",
+                 "c16_zs_tumor_limit_auc": "C16 AUC limit"}
         return prefix + "  " + "  ".join(f"{names[k]} {row[k]:.4f}" for k in keys if k in row)
 
     # ------------------------------------------------------------ epoch 0
     best, best_epoch = -float("inf"), 0
     if not args.no_eval_epoch0:
         print("\nepoch 0 (initial model):", flush=True)
-        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0), **bracs_eval(0)}
+        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0), **wsi_eval(0)}
         write_log(row)
         print(summarise("epoch   0", row), flush=True)
         if args.select != "last":
@@ -382,7 +381,7 @@ def main():
         row = {"epoch": epoch, "loss_limit": float(np.mean(lim)), "loss_limit_unweighted": float(np.mean(lim_u)),
                "loss_quilt": float(np.mean(qls)), "neg_weight_mean": float(np.mean(wmeans)),
                "lr": opt.param_groups[0]["lr"], "epoch_s": round(time.time() - t_ep), "data_wait_s": round(t_data),
-               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch), **bracs_eval(epoch)}
+               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch), **wsi_eval(epoch)}
         write_log(row)
         print(summarise(f"epoch {epoch:3d}  limit {row['loss_limit']:.4f} (unw. {row['loss_limit_unweighted']:.4f})  "
                         f"quilt {row['loss_quilt']:.4f}  time {row['epoch_s']}s", row), flush=True)
@@ -397,14 +396,14 @@ def main():
     test_metrics = evaluate(model, test, device, args.num_workers)
     final_patch = {}
     if encoder or args.arch_feats:
-        print("\nevaluation of the selected checkpoint (patch-level / ARCH / BRACS):", flush=True)
+        print("\nevaluation of the selected checkpoint (patch-level / ARCH / WSI cohorts):", flush=True)
         final_patch = patch_eval("best")
-    final_bracs = bracs_eval("best")
+    final_wsi = wsi_eval("best")
     print(f"selected epoch {best_epoch} ({args.select})\ntest: "
           + "  ".join(f"{k} {v:.4f}" for k, v in test_metrics.items()), flush=True)
     (run_dir / "results.json").write_text(json.dumps(
         {"selected_epoch": best_epoch, "select": args.select, "val": ck["val"], "test": test_metrics,
-         "patch_eval": final_patch, "bracs_zs": final_bracs, "train_time_s": round(time.time() - t0)}, indent=2, default=float))
+         "patch_eval": final_patch, **wsi_by_cohort(final_wsi), "train_time_s": round(time.time() - t0)}, indent=2, default=float))
 
     summary = {"run": run_dir.name, "init_txt_from": Path(args.init_txt_from).parent.name if args.init_txt_from else "",
                "quilt_weight": args.quilt_weight, "quilt_batch_size": args.quilt_batch_size,
@@ -414,10 +413,10 @@ def main():
                "selected_epoch": best_epoch, "quilt_val_mean_recall": round(ck["val"].get("quilt_val_mean_recall", -1), 4),
                **{f"test_{k}": round(v, 4) for k, v in test_metrics.items()},
                **{k: round(v, 4) for k, v in final_patch.items()},
-               **{k: round(v, 4) for k, v in final_bracs.items()}}
+               **{k: round(v, 4) for k, v in final_wsi.items()}}
     patch_cols = patch_summary_cols(args.zs_all)
-    fields = [k for k in summary if not k.startswith(("zs_", "arch_", "bracs_zs_"))] + patch_cols \
-        + bracs_summary_columns(zs_ks, True, bracs_tasks)
+    fields = [k for k in summary if not k.startswith(("zs_", "arch_", *WSI_PREFIXES))] + patch_cols \
+        + wsi_summary_columns(args, zs_ks, True)
     path = Path(args.runs_dir) / "summary_limit_mix.csv"
     append_summary(path, summary, fields)
     print(f"saved run to {run_dir}")

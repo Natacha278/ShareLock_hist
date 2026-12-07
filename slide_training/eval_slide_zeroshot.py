@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """
 Slide-level zero-shot classification with a text projection, no training: TCGA (test split of the
-slide-report pairs) and BRACS whole-slide images (official split), with two protocols.
+slide-report pairs), BRACS whole-slide images (official split) and CAMELYON16 (lymph-node metastases, 399 slides),
+with two protocols.
 
 1) CONCH protocol (all methods) -- a re-implementation of mahmoodlab/CONCH conch/downstream/zeroshot_path.py
    (zero_shot_classifier + topj_pooling + run_mizero = MI-Zero), with frozen UNI2-h patches instead of CONCH:
@@ -33,6 +34,14 @@ Tasks
   BRACS (official split, default test = 87 slides, the ABMIL baseline's test set; zero-shot needs no
     training data, so --bracs-split all is also valid):
     3class benign / atypical / malignant, 7class N PB UDH FEA ADH DCIS IC (zeroshot_prompts.CLASSES)
+  CAMELYON16 (camelyon16_wsi.py; labels and lesion stage from an annotation CSV such as
+    $SCRATCH/camelyon16/CAMELYON16.csv; default --c16-split all = the 399 slides, test = official 129), binary
+    normal / tumor (zeroshot_prompts.CLASSES["camelyon16"]; class 1 = tumor, so the AUC scores p(tumor)):
+    tumor = every slide; macro / micro / itc = normal slides + the tumor slides of that lesion stage (--c16-tasks,
+    default tumor,macro,micro). Tumour is often a tiny fraction of a positive slide (half the positives are
+    micrometastases), so mean pooling is expected near chance and small top-j to carry the signal; the normal
+    top-j logit is nearly constant across slides, so the decision is a threshold on the tumour score: read the AUC
+    (threshold-free) first, balanced accuracy depends on prompt calibration.
 
 Checkpoints: any train_projection-format checkpoint (project="text"): Quilt runs (model_best.pt),
 train_slide_text / train_limit / train_limit_mix (*_projection.pt), train_o1b_* (model_best.pt). A LIMIT
@@ -40,14 +49,20 @@ run's full model_best.pt (or its *_projection.pt with model_best.pt next to it) 
 
 Results go to <out-dir> (default <checkpoint folder>/slide_zs_<timestamp>/): results.json, prompts.json,
 metrics_<task>.csv (one row per pooling), confusion_<task>_<pooling>.csv, predictions_bracs_<task>.csv;
-one row is appended to <runs-dir>/summary_slide_zs.csv (balanced accuracies).
+c16/ adds predictions_c16_<task>.csv and scores.csv (per slide: label, lesion stage, tumour area, number of patches
+and the pooled margin cos(tumor) - cos(normal) of every pooling, for AUC versus tumour burden);
+one row is appended to <runs-dir>/summary_slide_zs.csv (balanced accuracies; ROC AUC for BRACS / CAMELYON16).
 
 Examples:
-  # TCGA + BRACS, any method
+  # TCGA + BRACS + CAMELYON16, any method
   python eval_slide_zeroshot.py --ckpt .../runs_o1b/<run>/model_best.pt --txt-model .../weights/BioLORD-2023 \
     --features-dir $SLURM_TMPDIR/bags --txt-feats .../tcga_reports_BioLORD-2023.pt \
     --bracs-features-dir $SCRATCH/bracs_trident/20x_256px_0px_overlap/features_uni_v2 \
-    --bracs-labels .../runs_abmil/bracs_uni2h_abmil/labels.csv
+    --bracs-labels .../runs_abmil/bracs_uni2h_abmil/labels.csv \
+    --c16-features-dir $SCRATCH/c16_uni_bags_fp16 --c16-labels $SCRATCH/camelyon16/CAMELYON16.csv
+  # CAMELYON16 only, on the held-out slides of a few-shot seed
+  python eval_slide_zeroshot.py --ckpt ... --txt-model ... --c16-features-dir ... --c16-labels ... \
+    --c16-slide-list .../fewshot_seed0_test.csv
   # BRACS only, LIMIT run (CONCH + LIMIT protocols)
   python eval_slide_zeroshot.py --ckpt .../runs_limit/<run>/model_best.pt --txt-model .../BioLORD-2023 \
     --bracs-features-dir ... --bracs-wsi-root $SCRATCH/bracs/BRACS_WSI
@@ -122,6 +137,11 @@ SUBTYPE_TASKS = {"lung": ["LUAD", "LUSC"], "kidney": ["KIRC", "KIRP", "KICH"], "
 TCGA_TASKS = ("lung", "kidney", "brain", "pancancer")
 BRACS_TASKS = ("3class", "7class")
 BRACS_CLASSES = {"7class": CLASSES["bracs"], "3class": CLASSES["bracs_3class"]}
+C16_TASKS = ("tumor", "macro", "micro", "itc")           # camelyon16_wsi.TASKS
+C16_DEFAULT_TASKS = ("tumor", "macro", "micro")
+C16_CLASSES = CLASSES["camelyon16"]                      # {"normal": [...], "tumor": [...]}, in that order
+C16_TISSUE = "lymph node"                                # LIMIT protocol prefix: "lymph node tissue, <class name>"
+assert list(C16_CLASSES) == ["normal", "tumor"], "CAMELYON16 classes must be ordered normal, tumor (AUC on p(tumor))"
 
 
 def label_of(project):
@@ -386,6 +406,68 @@ def bracs_zero_shot(model, encoder, bracs, ks=DEFAULT_KS, out_dir=None, tasks=BR
     return {k.replace("bracs_", "", 1): v for k, v in results.items()}
 
 
+# ----------------------------------------------------------------------------- CAMELYON16
+def _record_sizes(items, sizes):
+    for key, x in items:
+        sizes[key] = int(len(x))
+        yield key, x
+
+
+@torch.no_grad()
+def camelyon16_zero_shot(model, encoder, c16, ks=DEFAULT_KS, out_dir=None, tasks=C16_DEFAULT_TASKS, prompt_cache=None,
+                         limit_model=None, limit_prefix=True, verbose=True):
+    """CAMELYON16 WSIs (camelyon16_wsi.Camelyon16WSI), binary normal / tumor, every slide scored once.
+    Returns {"<task>/<topk|limit>": {metrics}} for task in tumor / macro / micro / itc (macro / micro / itc = the normal
+    slides + the tumor slides of that lesion stage; a task with a single class present is skipped). With out_dir, also
+    scores.csv: per slide the pooled margin cos(tumor) - cos(normal) of every pooling (the AUC of a margin column
+    equals the reported AUC: p(tumor) is a monotone function of it), its label, lesion stage, tumour area and size."""
+    model.eval()
+    if limit_model is not None:
+        limit_model.eval()
+    labs = list(C16_CLASSES)                                               # ["normal", "tumor"]
+    labels, W = conch_classifier(model, encoder, C16_CLASSES, prompt_cache=prompt_cache)
+    Q = None
+    if limit_model is not None:
+        _, Q = limit_queries(limit_model, encoder, C16_CLASSES, {l: C16_TISSUE for l in labs}, prefix=limit_prefix,
+                             prompt_cache=prompt_cache)
+    sizes = {}
+    keys, P, L = _score_slides(model, _record_sizes(c16, sizes), W, ks, limit_model, Q)
+    if not keys:
+        return {}
+    cols = [labels.index(l) for l in labs]
+    scale = logit_scale_of(model)
+    limit_scale = 1.0 / limit_model.nce_temperature if limit_model is not None else None
+    results = {}
+    for task in tasks:
+        idx = [i for i, s in enumerate(keys) if c16.in_task(s, task)]
+        y_lab = [c16.meta[keys[i]]["label"] for i in idx]
+        if len(set(y_lab)) < 2:
+            if verbose:
+                print(f"  slide-zs c16_{task:10s} {len(idx)} slides with a single class: skipped", flush=True)
+            continue
+        sel = torch.tensor(idx, dtype=torch.long)
+        results.update(_evaluate(f"c16_{task}", labs, y_lab, P[sel], L[sel] if L is not None else None, cols, ks,
+                                 scale, limit_scale, out_dir, slide_ids=[keys[i] for i in idx], verbose=verbose))
+    if out_dir is not None:
+        names = [k_name(k) for k in ks]
+        margin = (P[:, :, cols[1]] - P[:, :, cols[0]]).numpy()                # [S, len(ks)]
+        lmargin = (L[:, cols[1]] - L[:, cols[0]]).numpy() if L is not None else None
+        with open(Path(out_dir) / "scores.csv", "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["slide_id", "split", "label", "stage", "tumor_area_pct", "max_lesion_diam_mm", "n_lesions",
+                        "n_patches"] + [f"margin_{n}" for n in names] + (["margin_limit"] if L is not None else []))
+            def num(v):
+                return "" if v != v else (int(v) if float(v).is_integer() else v)          # NaN -> empty
+
+            for i, s in enumerate(keys):
+                m = c16.meta[s]
+                w.writerow([s, m["split"] or "", m["label"], m["stage"], num(m["tumor_area_pct"]),
+                            num(m["max_lesion_diam_mm"]), num(m["n_lesions"]), sizes.get(s, "")]
+                           + [f"{v:.6g}" for v in margin[i]]
+                           + ([f"{lmargin[i]:.6g}"] if lmargin is not None else []))
+    return {k.replace("c16_", "", 1): v for k, v in results.items()}
+
+
 # ----------------------------------------------------------------------------- flat views / summaries
 def flat(results, prefix="slide_zs_"):
     """{'<prefix><task>_<pooling>': balanced accuracy, '<prefix>mean_<pooling>': ...} for logs / summaries."""
@@ -395,14 +477,24 @@ def flat(results, prefix="slide_zs_"):
     return out
 
 
-def flat_bracs(results):
-    """BRACS balanced accuracy and ROC AUC: bracs_zs_<task>_<pooling>, bracs_zs_<task>_<pooling>_auc."""
+def flat_wsi(results, prefix):
+    """External WSI cohort: balanced accuracy and ROC AUC, <prefix><task>_<pooling> and <prefix><task>_<pooling>_auc."""
     out = {}
     for n, r in results.items():
         if isinstance(r, dict):
-            out["bracs_zs_" + n.replace("/", "_")] = r["bacc"]
-            out["bracs_zs_" + n.replace("/", "_") + "_auc"] = r["roc_auc"]
+            out[prefix + n.replace("/", "_")] = r["bacc"]
+            out[prefix + n.replace("/", "_") + "_auc"] = r["roc_auc"]
     return out
+
+
+def flat_bracs(results):
+    """BRACS balanced accuracy and ROC AUC: bracs_zs_<task>_<pooling>, bracs_zs_<task>_<pooling>_auc."""
+    return flat_wsi(results, "bracs_zs_")
+
+
+def flat_c16(results):
+    """CAMELYON16 balanced accuracy and ROC AUC: c16_zs_<task>_<pooling>, c16_zs_<task>_<pooling>_auc."""
+    return flat_wsi(results, "c16_zs_")
 
 
 def poolings(ks=DEFAULT_KS, limit=False):
@@ -413,12 +505,22 @@ def summary_columns(prefix="", ks=DEFAULT_KS, limit=False, tasks=TCGA_TASKS):
     return [f"slide_zs_{prefix}{t}_{p}" for t in list(tasks) + ["mean"] for p in poolings(ks, limit)]
 
 
-def bracs_summary_columns(ks=DEFAULT_KS, limit=False, tasks=BRACS_TASKS, auc=True):
+def _wsi_columns(prefix, tasks, ks, limit, auc):
     cols = []
     for t in tasks:
         for p in poolings(ks, limit):
-            cols += [f"bracs_zs_{t}_{p}"] + ([f"bracs_zs_{t}_{p}_auc"] if auc else [])
+            cols += [f"{prefix}{t}_{p}"] + ([f"{prefix}{t}_{p}_auc"] if auc else [])
     return cols
+
+
+def bracs_summary_columns(ks=DEFAULT_KS, limit=False, tasks=BRACS_TASKS, auc=True):
+    return _wsi_columns("bracs_zs_", tasks, ks, limit, auc)
+
+
+def c16_summary_columns(ks=DEFAULT_KS, limit=False, tasks=C16_DEFAULT_TASKS, auc=True):
+    """Fixed columns across runs: the default tasks plus any extra task asked for, in C16_TASKS order."""
+    tasks = [t for t in C16_TASKS if t in C16_DEFAULT_TASKS or t in tasks]
+    return _wsi_columns("c16_zs_", tasks, ks, limit, auc)
 
 
 def add_bracs_args(p):
@@ -430,7 +532,30 @@ def add_bracs_args(p):
     g.add_argument("--bracs-split", choices=["test", "val", "train", "all"], default="test")
     g.add_argument("--bracs-tasks", default="3class,7class")
     g.add_argument("--limit-prefix", choices=["tissue", "none"], default="tissue",
-                   help="LIMIT protocol: prepend '<tissue> tissue, ' to class names (paper) or not")
+                   help="LIMIT protocol (BRACS and CAMELYON16): prepend '<tissue> tissue, ' to class names (paper) or not")
+    return g
+
+
+def add_c16_args(p):
+    """CAMELYON16 zero-shot options shared by the training scripts and this CLI."""
+    g = p.add_argument_group("CAMELYON16 WSI zero-shot")
+    g.add_argument("--c16-features-dir", default=None,
+                   help="UNI2-h bags of the CAMELYON16 WSIs (fp16 .npy from stage_bags.py, or TRIDENT .h5)")
+    g.add_argument("--c16-labels", default=None,
+                   help="annotation CSV: WSI, GT (Normal/Tumor)[, lesion_stage, tumor_area_pct, ...], "
+                        "e.g. $SCRATCH/camelyon16/CAMELYON16.csv")
+    g.add_argument("--c16-split", choices=["all", "train", "test"], default="all",
+                   help="all = the 399 slides (zero-shot uses no training data; default); test = official 129")
+    g.add_argument("--c16-slide-list", default=None,
+                   help="restrict to these slides (one id per line, or a CSV with slide_id / WSI), e.g. the held-out "
+                        "slides of a few-shot seed")
+    g.add_argument("--c16-tasks", default=",".join(C16_DEFAULT_TASKS),
+                   help=f"subset of {','.join(C16_TASKS)}: tumor = every slide; macro / micro / itc = normal slides + "
+                        f"the tumor slides of that lesion stage")
+    g.add_argument("--c16-no-cache", action="store_true",
+                   help="read the bags from disk at every evaluation instead of caching them in RAM "
+                        "(the 399 slides take ~20 GB fp16)")
+    g.add_argument("--c16-workers", type=int, default=8, help="threads reading the bags into the RAM cache")
     return g
 
 
@@ -454,6 +579,94 @@ def bracs_tasks_of(args):
     if bad:
         raise SystemExit(f"unknown --bracs-tasks {bad}; choose from {BRACS_TASKS}")
     return tasks
+
+
+def load_c16(args, cache=True):
+    """Camelyon16WSI from the --c16-* arguments (None when --c16-features-dir is not given); bags cached in RAM
+    unless --c16-no-cache."""
+    if not getattr(args, "c16_features_dir", None):
+        return None
+    if not getattr(args, "c16_labels", None):
+        raise SystemExit("--c16-features-dir needs --c16-labels (annotation CSV, e.g. $SCRATCH/camelyon16/CAMELYON16.csv)")
+    from camelyon16_wsi import Camelyon16WSI
+    ds = Camelyon16WSI(args.c16_features_dir, args.c16_labels, split=getattr(args, "c16_split", "all"),
+                       slide_list=getattr(args, "c16_slide_list", None))
+    if len(ds) == 0:
+        raise SystemExit("no CAMELYON16 slide with both a label and a feature file")
+    for t in c16_tasks_of(args):
+        n0, n1 = ds.task_counts(t)
+        print(f"[c16] task {t}: {n0} normal + {n1} tumor slides", flush=True)
+    if cache and not getattr(args, "c16_no_cache", False):
+        ds.load(workers=getattr(args, "c16_workers", 8))
+    return ds
+
+
+def c16_tasks_of(args):
+    tasks = tuple(t.strip().lower() for t in getattr(args, "c16_tasks", ",".join(C16_DEFAULT_TASKS)).split(",")
+                  if t.strip())
+    bad = [t for t in tasks if t not in C16_TASKS]
+    if bad:
+        raise SystemExit(f"unknown --c16-tasks {bad}; choose from {C16_TASKS}")
+    return tasks
+
+
+# ----------------------------------------------------------------------------- external WSI cohorts (trainers)
+# Every training script monitors the same external whole-slide cohorts through these five functions, so a new cohort
+# is added here once. Monitoring only: never used for model selection.
+WSI_EVAL = {"bracs": bracs_zero_shot, "c16": camelyon16_zero_shot}
+WSI_PREFIXES = ("bracs_zs_", "c16_zs_")          # flat keys / summary columns of each cohort
+
+
+def add_wsi_args(p):
+    """Options of every external WSI cohort (BRACS, CAMELYON16)."""
+    add_bracs_args(p)
+    add_c16_args(p)
+
+
+def wsi_requested(args):
+    """Was any external WSI cohort asked for (then the trainers need --txt-model to encode the prompts)?"""
+    return bool(getattr(args, "bracs_features_dir", None) or getattr(args, "c16_features_dir", None))
+
+
+def load_wsi_cohorts(args, cache=True):
+    """{name: (dataset, tasks)} for the cohorts given on the command line ('bracs', 'c16'); {} when none. Task names
+    are checked even when a cohort is not loaded (they also fix the summary columns)."""
+    bracs_tasks, c16_tasks = bracs_tasks_of(args), c16_tasks_of(args)
+    cohorts = {}
+    bracs = load_bracs(args, cache)
+    if bracs is not None:
+        cohorts["bracs"] = (bracs, bracs_tasks)
+    c16 = load_c16(args, cache)
+    if c16 is not None:
+        cohorts["c16"] = (c16, c16_tasks)
+    return cohorts
+
+
+def wsi_zero_shot(cohorts, model, encoder, ks, run_dir, subdir, limit_model=None, limit_prefix=True, verbose=True):
+    """Zero-shot on every cohort of load_wsi_cohorts(): outputs in <run_dir>/<name>_zs/<subdir>/ (metrics, confusions,
+    predictions, results.json, prompts.json; CAMELYON16 also scores.csv). Returns the flat dict
+    {'<name>_zs_<task>_<pooling>[_auc]': value} (BRACS keys and folders unchanged from bracs_zero_shot)."""
+    out = {}
+    for name, (ds, tasks) in cohorts.items():
+        d = Path(run_dir) / f"{name}_zs" / str(subdir)
+        d.mkdir(parents=True, exist_ok=True)
+        prompts = {}
+        res = WSI_EVAL[name](model, encoder, ds, ks, d, tasks, prompts, limit_model=limit_model,
+                             limit_prefix=limit_prefix, verbose=verbose)
+        (d / "results.json").write_text(json.dumps(res, indent=2))
+        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+        out.update(flat_wsi(res, f"{name}_zs_"))
+    return out
+
+
+def wsi_by_cohort(flat_results):
+    """{'bracs_zs': {...}, 'c16_zs': {...}} view of a wsi_zero_shot() result, for results.json."""
+    return {p.rstrip("_"): {k: v for k, v in flat_results.items() if k.startswith(p)} for p in WSI_PREFIXES}
+
+
+def wsi_summary_columns(args, ks=DEFAULT_KS, limit=False):
+    """Fixed summary columns of every cohort (written whether or not the cohort was evaluated in this run)."""
+    return bracs_summary_columns(ks, limit, bracs_tasks_of(args)) + c16_summary_columns(ks, limit, c16_tasks_of(args))
 
 
 def evaluate_split(model, encoder, ds, device, num_workers=4, ks=DEFAULT_KS, pancancer_min=10, out_dir=None,
@@ -540,6 +753,7 @@ def main():
     g.add_argument("--max-patches", type=int, default=0, help="random patch subset per slide (0 = all)")
     g.add_argument("--num-workers", type=int, default=8)
     add_bracs_args(p)
+    add_c16_args(p)
     p.add_argument("--ks", default="1,5,10,50,100", help="top-j pooling (CONCH: 1,5,10,50,100; 0 = mean, extra)")
     p.add_argument("--no-limit-zs", action="store_true", help="LIMIT checkpoint: CONCH protocol only")
     p.add_argument("--out-dir", default=None)
@@ -548,8 +762,12 @@ def main():
     args = p.parse_args()
     if bool(args.features_dir) != bool(args.txt_feats):
         p.error("TCGA needs both --features-dir and --txt-feats")
-    if not args.features_dir and not args.bracs_features_dir:
-        p.error("nothing to evaluate: give --features-dir/--txt-feats (TCGA) and/or --bracs-features-dir (BRACS)")
+    if not args.features_dir and not args.bracs_features_dir and not args.c16_features_dir:
+        p.error("nothing to evaluate: give --features-dir/--txt-feats (TCGA), --bracs-features-dir (BRACS) and/or "
+                "--c16-features-dir (CAMELYON16)")
+    c16_tasks = c16_tasks_of(args)
+    if args.c16_features_dir and not args.c16_labels:
+        p.error("--c16-features-dir needs --c16-labels (annotation CSV)")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     ckpt_path = Path(args.ckpt)
@@ -594,13 +812,26 @@ def main():
                             "results": res}
         row.update({"bracs_split": args.bracs_split, **{k: round(v, 4) for k, v in flat_bracs(res).items()}})
 
+    if args.c16_features_dir:
+        c16 = load_c16(args, cache=False)                  # one pass: no need to hold every bag in RAM
+        d = out / "c16"
+        d.mkdir(exist_ok=True)
+        prompts = {}
+        res = camelyon16_zero_shot(model, encoder, c16, ks, d, c16_tasks, prompts, limit_model, limit_prefix)
+        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+        c16_split = args.c16_split + (f":{Path(args.c16_slide_list).name}" if args.c16_slide_list else "")
+        all_res["c16"] = {"split": c16_split, "n": len(c16), "counts": c16.describe(),
+                          "missing_features": c16.missing, "results": res}
+        row.update({"c16_split": c16_split, **{k: round(v, 4) for k, v in flat_c16(res).items()}})
+
     (out / "results.json").write_text(json.dumps({"ckpt": str(ckpt_path), "ks": ks, "protocol": "conch" +
                                                   ("+limit" if limit_model is not None else ""), **all_res}, indent=2))
     (out / "config.json").write_text(json.dumps(vars(args), indent=2))
     runs_dir = Path(args.runs_dir) if args.runs_dir else ckpt_path.parent.parent
     path = runs_dir / "summary_slide_zs.csv"
     lim = limit_model is not None
-    cols = ["run", "ckpt", "split", "bracs_split"] + summary_columns("", ks, lim) + bracs_summary_columns(ks, lim)
+    cols = ["run", "ckpt", "split", "bracs_split", "c16_split"] + summary_columns("", ks, lim) \
+        + bracs_summary_columns(ks, lim) + c16_summary_columns(ks, lim, c16_tasks)
     append_summary(path, row, cols)
     print(f"\nsaved results to {out}  (summary row appended to {path})")
 

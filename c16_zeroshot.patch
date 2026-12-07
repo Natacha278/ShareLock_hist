@@ -1,0 +1,1260 @@
+diff --git a/slide_training/eval_slide_zeroshot.py b/slide_training/eval_slide_zeroshot.py
+index df3bf33..6441e68 100644
+--- a/slide_training/eval_slide_zeroshot.py
++++ b/slide_training/eval_slide_zeroshot.py
+@@ -1,7 +1,8 @@
+ #!/usr/bin/env python
+ """
+ Slide-level zero-shot classification with a text projection, no training: TCGA (test split of the
+-slide-report pairs) and BRACS whole-slide images (official split), with two protocols.
++slide-report pairs), BRACS whole-slide images (official split) and CAMELYON16 (lymph-node metastases, 399 slides),
++with two protocols.
+ 
+ 1) CONCH protocol (all methods) -- a re-implementation of mahmoodlab/CONCH conch/downstream/zeroshot_path.py
+    (zero_shot_classifier + topj_pooling + run_mizero = MI-Zero), with frozen UNI2-h patches instead of CONCH:
+@@ -33,6 +34,14 @@ Tasks
+   BRACS (official split, default test = 87 slides, the ABMIL baseline's test set; zero-shot needs no
+     training data, so --bracs-split all is also valid):
+     3class benign / atypical / malignant, 7class N PB UDH FEA ADH DCIS IC (zeroshot_prompts.CLASSES)
++  CAMELYON16 (camelyon16_wsi.py; labels and lesion stage from an annotation CSV such as
++    $SCRATCH/camelyon16/CAMELYON16.csv; default --c16-split all = the 399 slides, test = official 129), binary
++    normal / tumor (zeroshot_prompts.CLASSES["camelyon16"]; class 1 = tumor, so the AUC scores p(tumor)):
++    tumor = every slide; macro / micro / itc = normal slides + the tumor slides of that lesion stage (--c16-tasks,
++    default tumor,macro,micro). Tumour is often a tiny fraction of a positive slide (half the positives are
++    micrometastases), so mean pooling is expected near chance and small top-j to carry the signal; the normal
++    top-j logit is nearly constant across slides, so the decision is a threshold on the tumour score: read the AUC
++    (threshold-free) first, balanced accuracy depends on prompt calibration.
+ 
+ Checkpoints: any train_projection-format checkpoint (project="text"): Quilt runs (model_best.pt),
+ train_slide_text / train_limit / train_limit_mix (*_projection.pt), train_o1b_* (model_best.pt). A LIMIT
+@@ -40,14 +49,20 @@ run's full model_best.pt (or its *_projection.pt with model_best.pt next to it)
+ 
+ Results go to <out-dir> (default <checkpoint folder>/slide_zs_<timestamp>/): results.json, prompts.json,
+ metrics_<task>.csv (one row per pooling), confusion_<task>_<pooling>.csv, predictions_bracs_<task>.csv;
+-one row is appended to <runs-dir>/summary_slide_zs.csv (balanced accuracies).
++c16/ adds predictions_c16_<task>.csv and scores.csv (per slide: label, lesion stage, tumour area, number of patches
++and the pooled margin cos(tumor) - cos(normal) of every pooling, for AUC versus tumour burden);
++one row is appended to <runs-dir>/summary_slide_zs.csv (balanced accuracies; ROC AUC for BRACS / CAMELYON16).
+ 
+ Examples:
+-  # TCGA + BRACS, any method
++  # TCGA + BRACS + CAMELYON16, any method
+   python eval_slide_zeroshot.py --ckpt .../runs_o1b/<run>/model_best.pt --txt-model .../weights/BioLORD-2023 \
+     --features-dir $SLURM_TMPDIR/bags --txt-feats .../tcga_reports_BioLORD-2023.pt \
+     --bracs-features-dir $SCRATCH/bracs_trident/20x_256px_0px_overlap/features_uni_v2 \
+-    --bracs-labels .../runs_abmil/bracs_uni2h_abmil/labels.csv
++    --bracs-labels .../runs_abmil/bracs_uni2h_abmil/labels.csv \
++    --c16-features-dir $SCRATCH/c16_uni_bags_fp16 --c16-labels $SCRATCH/camelyon16/CAMELYON16.csv
++  # CAMELYON16 only, on the held-out slides of a few-shot seed
++  python eval_slide_zeroshot.py --ckpt ... --txt-model ... --c16-features-dir ... --c16-labels ... \
++    --c16-slide-list .../fewshot_seed0_test.csv
+   # BRACS only, LIMIT run (CONCH + LIMIT protocols)
+   python eval_slide_zeroshot.py --ckpt .../runs_limit/<run>/model_best.pt --txt-model .../BioLORD-2023 \
+     --bracs-features-dir ... --bracs-wsi-root $SCRATCH/bracs/BRACS_WSI
+@@ -122,6 +137,11 @@ SUBTYPE_TASKS = {"lung": ["LUAD", "LUSC"], "kidney": ["KIRC", "KIRP", "KICH"], "
+ TCGA_TASKS = ("lung", "kidney", "brain", "pancancer")
+ BRACS_TASKS = ("3class", "7class")
+ BRACS_CLASSES = {"7class": CLASSES["bracs"], "3class": CLASSES["bracs_3class"]}
++C16_TASKS = ("tumor", "macro", "micro", "itc")           # camelyon16_wsi.TASKS
++C16_DEFAULT_TASKS = ("tumor", "macro", "micro")
++C16_CLASSES = CLASSES["camelyon16"]                      # {"normal": [...], "tumor": [...]}, in that order
++C16_TISSUE = "lymph node"                                # LIMIT protocol prefix: "lymph node tissue, <class name>"
++assert list(C16_CLASSES) == ["normal", "tumor"], "CAMELYON16 classes must be ordered normal, tumor (AUC on p(tumor))"
+ 
+ 
+ def label_of(project):
+@@ -386,6 +406,68 @@ def bracs_zero_shot(model, encoder, bracs, ks=DEFAULT_KS, out_dir=None, tasks=BR
+     return {k.replace("bracs_", "", 1): v for k, v in results.items()}
+ 
+ 
++# ----------------------------------------------------------------------------- CAMELYON16
++def _record_sizes(items, sizes):
++    for key, x in items:
++        sizes[key] = int(len(x))
++        yield key, x
++
++
++@torch.no_grad()
++def camelyon16_zero_shot(model, encoder, c16, ks=DEFAULT_KS, out_dir=None, tasks=C16_DEFAULT_TASKS, prompt_cache=None,
++                         limit_model=None, limit_prefix=True, verbose=True):
++    """CAMELYON16 WSIs (camelyon16_wsi.Camelyon16WSI), binary normal / tumor, every slide scored once.
++    Returns {"<task>/<topk|limit>": {metrics}} for task in tumor / macro / micro / itc (macro / micro / itc = the normal
++    slides + the tumor slides of that lesion stage; a task with a single class present is skipped). With out_dir, also
++    scores.csv: per slide the pooled margin cos(tumor) - cos(normal) of every pooling (the AUC of a margin column
++    equals the reported AUC: p(tumor) is a monotone function of it), its label, lesion stage, tumour area and size."""
++    model.eval()
++    if limit_model is not None:
++        limit_model.eval()
++    labs = list(C16_CLASSES)                                               # ["normal", "tumor"]
++    labels, W = conch_classifier(model, encoder, C16_CLASSES, prompt_cache=prompt_cache)
++    Q = None
++    if limit_model is not None:
++        _, Q = limit_queries(limit_model, encoder, C16_CLASSES, {l: C16_TISSUE for l in labs}, prefix=limit_prefix,
++                             prompt_cache=prompt_cache)
++    sizes = {}
++    keys, P, L = _score_slides(model, _record_sizes(c16, sizes), W, ks, limit_model, Q)
++    if not keys:
++        return {}
++    cols = [labels.index(l) for l in labs]
++    scale = logit_scale_of(model)
++    limit_scale = 1.0 / limit_model.nce_temperature if limit_model is not None else None
++    results = {}
++    for task in tasks:
++        idx = [i for i, s in enumerate(keys) if c16.in_task(s, task)]
++        y_lab = [c16.meta[keys[i]]["label"] for i in idx]
++        if len(set(y_lab)) < 2:
++            if verbose:
++                print(f"  slide-zs c16_{task:10s} {len(idx)} slides with a single class: skipped", flush=True)
++            continue
++        sel = torch.tensor(idx, dtype=torch.long)
++        results.update(_evaluate(f"c16_{task}", labs, y_lab, P[sel], L[sel] if L is not None else None, cols, ks,
++                                 scale, limit_scale, out_dir, slide_ids=[keys[i] for i in idx], verbose=verbose))
++    if out_dir is not None:
++        names = [k_name(k) for k in ks]
++        margin = (P[:, :, cols[1]] - P[:, :, cols[0]]).numpy()                # [S, len(ks)]
++        lmargin = (L[:, cols[1]] - L[:, cols[0]]).numpy() if L is not None else None
++        with open(Path(out_dir) / "scores.csv", "w", newline="") as fh:
++            w = csv.writer(fh)
++            w.writerow(["slide_id", "split", "label", "stage", "tumor_area_pct", "max_lesion_diam_mm", "n_lesions",
++                        "n_patches"] + [f"margin_{n}" for n in names] + (["margin_limit"] if L is not None else []))
++            def num(v):
++                return "" if v != v else (int(v) if float(v).is_integer() else v)          # NaN -> empty
++
++            for i, s in enumerate(keys):
++                m = c16.meta[s]
++                w.writerow([s, m["split"] or "", m["label"], m["stage"], num(m["tumor_area_pct"]),
++                            num(m["max_lesion_diam_mm"]), num(m["n_lesions"]), sizes.get(s, "")]
++                           + [f"{v:.6g}" for v in margin[i]]
++                           + ([f"{lmargin[i]:.6g}"] if lmargin is not None else []))
++    return {k.replace("c16_", "", 1): v for k, v in results.items()}
++
++
+ # ----------------------------------------------------------------------------- flat views / summaries
+ def flat(results, prefix="slide_zs_"):
+     """{'<prefix><task>_<pooling>': balanced accuracy, '<prefix>mean_<pooling>': ...} for logs / summaries."""
+@@ -395,16 +477,26 @@ def flat(results, prefix="slide_zs_"):
+     return out
+ 
+ 
+-def flat_bracs(results):
+-    """BRACS balanced accuracy and ROC AUC: bracs_zs_<task>_<pooling>, bracs_zs_<task>_<pooling>_auc."""
++def flat_wsi(results, prefix):
++    """External WSI cohort: balanced accuracy and ROC AUC, <prefix><task>_<pooling> and <prefix><task>_<pooling>_auc."""
+     out = {}
+     for n, r in results.items():
+         if isinstance(r, dict):
+-            out["bracs_zs_" + n.replace("/", "_")] = r["bacc"]
+-            out["bracs_zs_" + n.replace("/", "_") + "_auc"] = r["roc_auc"]
++            out[prefix + n.replace("/", "_")] = r["bacc"]
++            out[prefix + n.replace("/", "_") + "_auc"] = r["roc_auc"]
+     return out
+ 
+ 
++def flat_bracs(results):
++    """BRACS balanced accuracy and ROC AUC: bracs_zs_<task>_<pooling>, bracs_zs_<task>_<pooling>_auc."""
++    return flat_wsi(results, "bracs_zs_")
++
++
++def flat_c16(results):
++    """CAMELYON16 balanced accuracy and ROC AUC: c16_zs_<task>_<pooling>, c16_zs_<task>_<pooling>_auc."""
++    return flat_wsi(results, "c16_zs_")
++
++
+ def poolings(ks=DEFAULT_KS, limit=False):
+     return [k_name(k) for k in ks] + (["limit"] if limit else [])
+ 
+@@ -413,14 +505,24 @@ def summary_columns(prefix="", ks=DEFAULT_KS, limit=False, tasks=TCGA_TASKS):
+     return [f"slide_zs_{prefix}{t}_{p}" for t in list(tasks) + ["mean"] for p in poolings(ks, limit)]
+ 
+ 
+-def bracs_summary_columns(ks=DEFAULT_KS, limit=False, tasks=BRACS_TASKS, auc=True):
++def _wsi_columns(prefix, tasks, ks, limit, auc):
+     cols = []
+     for t in tasks:
+         for p in poolings(ks, limit):
+-            cols += [f"bracs_zs_{t}_{p}"] + ([f"bracs_zs_{t}_{p}_auc"] if auc else [])
++            cols += [f"{prefix}{t}_{p}"] + ([f"{prefix}{t}_{p}_auc"] if auc else [])
+     return cols
+ 
+ 
++def bracs_summary_columns(ks=DEFAULT_KS, limit=False, tasks=BRACS_TASKS, auc=True):
++    return _wsi_columns("bracs_zs_", tasks, ks, limit, auc)
++
++
++def c16_summary_columns(ks=DEFAULT_KS, limit=False, tasks=C16_DEFAULT_TASKS, auc=True):
++    """Fixed columns across runs: the default tasks plus any extra task asked for, in C16_TASKS order."""
++    tasks = [t for t in C16_TASKS if t in C16_DEFAULT_TASKS or t in tasks]
++    return _wsi_columns("c16_zs_", tasks, ks, limit, auc)
++
++
+ def add_bracs_args(p):
+     """BRACS zero-shot options shared by the training scripts and this CLI."""
+     g = p.add_argument_group("BRACS WSI zero-shot")
+@@ -430,7 +532,30 @@ def add_bracs_args(p):
+     g.add_argument("--bracs-split", choices=["test", "val", "train", "all"], default="test")
+     g.add_argument("--bracs-tasks", default="3class,7class")
+     g.add_argument("--limit-prefix", choices=["tissue", "none"], default="tissue",
+-                   help="LIMIT protocol: prepend '<tissue> tissue, ' to class names (paper) or not")
++                   help="LIMIT protocol (BRACS and CAMELYON16): prepend '<tissue> tissue, ' to class names (paper) or not")
++    return g
++
++
++def add_c16_args(p):
++    """CAMELYON16 zero-shot options shared by the training scripts and this CLI."""
++    g = p.add_argument_group("CAMELYON16 WSI zero-shot")
++    g.add_argument("--c16-features-dir", default=None,
++                   help="UNI2-h bags of the CAMELYON16 WSIs (fp16 .npy from stage_bags.py, or TRIDENT .h5)")
++    g.add_argument("--c16-labels", default=None,
++                   help="annotation CSV: WSI, GT (Normal/Tumor)[, lesion_stage, tumor_area_pct, ...], "
++                        "e.g. $SCRATCH/camelyon16/CAMELYON16.csv")
++    g.add_argument("--c16-split", choices=["all", "train", "test"], default="all",
++                   help="all = the 399 slides (zero-shot uses no training data; default); test = official 129")
++    g.add_argument("--c16-slide-list", default=None,
++                   help="restrict to these slides (one id per line, or a CSV with slide_id / WSI), e.g. the held-out "
++                        "slides of a few-shot seed")
++    g.add_argument("--c16-tasks", default=",".join(C16_DEFAULT_TASKS),
++                   help=f"subset of {','.join(C16_TASKS)}: tumor = every slide; macro / micro / itc = normal slides + "
++                        f"the tumor slides of that lesion stage")
++    g.add_argument("--c16-no-cache", action="store_true",
++                   help="read the bags from disk at every evaluation instead of caching them in RAM "
++                        "(the 399 slides take ~20 GB fp16)")
++    g.add_argument("--c16-workers", type=int, default=8, help="threads reading the bags into the RAM cache")
+     return g
+ 
+ 
+@@ -456,6 +581,94 @@ def bracs_tasks_of(args):
+     return tasks
+ 
+ 
++def load_c16(args, cache=True):
++    """Camelyon16WSI from the --c16-* arguments (None when --c16-features-dir is not given); bags cached in RAM
++    unless --c16-no-cache."""
++    if not getattr(args, "c16_features_dir", None):
++        return None
++    if not getattr(args, "c16_labels", None):
++        raise SystemExit("--c16-features-dir needs --c16-labels (annotation CSV, e.g. $SCRATCH/camelyon16/CAMELYON16.csv)")
++    from camelyon16_wsi import Camelyon16WSI
++    ds = Camelyon16WSI(args.c16_features_dir, args.c16_labels, split=getattr(args, "c16_split", "all"),
++                       slide_list=getattr(args, "c16_slide_list", None))
++    if len(ds) == 0:
++        raise SystemExit("no CAMELYON16 slide with both a label and a feature file")
++    for t in c16_tasks_of(args):
++        n0, n1 = ds.task_counts(t)
++        print(f"[c16] task {t}: {n0} normal + {n1} tumor slides", flush=True)
++    if cache and not getattr(args, "c16_no_cache", False):
++        ds.load(workers=getattr(args, "c16_workers", 8))
++    return ds
++
++
++def c16_tasks_of(args):
++    tasks = tuple(t.strip().lower() for t in getattr(args, "c16_tasks", ",".join(C16_DEFAULT_TASKS)).split(",")
++                  if t.strip())
++    bad = [t for t in tasks if t not in C16_TASKS]
++    if bad:
++        raise SystemExit(f"unknown --c16-tasks {bad}; choose from {C16_TASKS}")
++    return tasks
++
++
++# ----------------------------------------------------------------------------- external WSI cohorts (trainers)
++# Every training script monitors the same external whole-slide cohorts through these five functions, so a new cohort
++# is added here once. Monitoring only: never used for model selection.
++WSI_EVAL = {"bracs": bracs_zero_shot, "c16": camelyon16_zero_shot}
++WSI_PREFIXES = ("bracs_zs_", "c16_zs_")          # flat keys / summary columns of each cohort
++
++
++def add_wsi_args(p):
++    """Options of every external WSI cohort (BRACS, CAMELYON16)."""
++    add_bracs_args(p)
++    add_c16_args(p)
++
++
++def wsi_requested(args):
++    """Was any external WSI cohort asked for (then the trainers need --txt-model to encode the prompts)?"""
++    return bool(getattr(args, "bracs_features_dir", None) or getattr(args, "c16_features_dir", None))
++
++
++def load_wsi_cohorts(args, cache=True):
++    """{name: (dataset, tasks)} for the cohorts given on the command line ('bracs', 'c16'); {} when none. Task names
++    are checked even when a cohort is not loaded (they also fix the summary columns)."""
++    bracs_tasks, c16_tasks = bracs_tasks_of(args), c16_tasks_of(args)
++    cohorts = {}
++    bracs = load_bracs(args, cache)
++    if bracs is not None:
++        cohorts["bracs"] = (bracs, bracs_tasks)
++    c16 = load_c16(args, cache)
++    if c16 is not None:
++        cohorts["c16"] = (c16, c16_tasks)
++    return cohorts
++
++
++def wsi_zero_shot(cohorts, model, encoder, ks, run_dir, subdir, limit_model=None, limit_prefix=True, verbose=True):
++    """Zero-shot on every cohort of load_wsi_cohorts(): outputs in <run_dir>/<name>_zs/<subdir>/ (metrics, confusions,
++    predictions, results.json, prompts.json; CAMELYON16 also scores.csv). Returns the flat dict
++    {'<name>_zs_<task>_<pooling>[_auc]': value} (BRACS keys and folders unchanged from bracs_zero_shot)."""
++    out = {}
++    for name, (ds, tasks) in cohorts.items():
++        d = Path(run_dir) / f"{name}_zs" / str(subdir)
++        d.mkdir(parents=True, exist_ok=True)
++        prompts = {}
++        res = WSI_EVAL[name](model, encoder, ds, ks, d, tasks, prompts, limit_model=limit_model,
++                             limit_prefix=limit_prefix, verbose=verbose)
++        (d / "results.json").write_text(json.dumps(res, indent=2))
++        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
++        out.update(flat_wsi(res, f"{name}_zs_"))
++    return out
++
++
++def wsi_by_cohort(flat_results):
++    """{'bracs_zs': {...}, 'c16_zs': {...}} view of a wsi_zero_shot() result, for results.json."""
++    return {p.rstrip("_"): {k: v for k, v in flat_results.items() if k.startswith(p)} for p in WSI_PREFIXES}
++
++
++def wsi_summary_columns(args, ks=DEFAULT_KS, limit=False):
++    """Fixed summary columns of every cohort (written whether or not the cohort was evaluated in this run)."""
++    return bracs_summary_columns(ks, limit, bracs_tasks_of(args)) + c16_summary_columns(ks, limit, c16_tasks_of(args))
++
++
+ def evaluate_split(model, encoder, ds, device, num_workers=4, ks=DEFAULT_KS, pancancer_min=10, out_dir=None,
+                    max_patches=0, prefix="", tasks=TCGA_TASKS, verbose=True, limit_model=None, limit_prefix=True):
+     """Slide zero-shot on every slide of a TCGABags split (all patches unless max_patches; restored afterwards).
+@@ -540,6 +753,7 @@ def main():
+     g.add_argument("--max-patches", type=int, default=0, help="random patch subset per slide (0 = all)")
+     g.add_argument("--num-workers", type=int, default=8)
+     add_bracs_args(p)
++    add_c16_args(p)
+     p.add_argument("--ks", default="1,5,10,50,100", help="top-j pooling (CONCH: 1,5,10,50,100; 0 = mean, extra)")
+     p.add_argument("--no-limit-zs", action="store_true", help="LIMIT checkpoint: CONCH protocol only")
+     p.add_argument("--out-dir", default=None)
+@@ -548,8 +762,12 @@ def main():
+     args = p.parse_args()
+     if bool(args.features_dir) != bool(args.txt_feats):
+         p.error("TCGA needs both --features-dir and --txt-feats")
+-    if not args.features_dir and not args.bracs_features_dir:
+-        p.error("nothing to evaluate: give --features-dir/--txt-feats (TCGA) and/or --bracs-features-dir (BRACS)")
++    if not args.features_dir and not args.bracs_features_dir and not args.c16_features_dir:
++        p.error("nothing to evaluate: give --features-dir/--txt-feats (TCGA), --bracs-features-dir (BRACS) and/or "
++                "--c16-features-dir (CAMELYON16)")
++    c16_tasks = c16_tasks_of(args)
++    if args.c16_features_dir and not args.c16_labels:
++        p.error("--c16-features-dir needs --c16-labels (annotation CSV)")
+ 
+     device = "cuda" if torch.cuda.is_available() else "cpu"
+     ckpt_path = Path(args.ckpt)
+@@ -594,13 +812,26 @@ def main():
+                             "results": res}
+         row.update({"bracs_split": args.bracs_split, **{k: round(v, 4) for k, v in flat_bracs(res).items()}})
+ 
++    if args.c16_features_dir:
++        c16 = load_c16(args, cache=False)                  # one pass: no need to hold every bag in RAM
++        d = out / "c16"
++        d.mkdir(exist_ok=True)
++        prompts = {}
++        res = camelyon16_zero_shot(model, encoder, c16, ks, d, c16_tasks, prompts, limit_model, limit_prefix)
++        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
++        c16_split = args.c16_split + (f":{Path(args.c16_slide_list).name}" if args.c16_slide_list else "")
++        all_res["c16"] = {"split": c16_split, "n": len(c16), "counts": c16.describe(),
++                          "missing_features": c16.missing, "results": res}
++        row.update({"c16_split": c16_split, **{k: round(v, 4) for k, v in flat_c16(res).items()}})
++
+     (out / "results.json").write_text(json.dumps({"ckpt": str(ckpt_path), "ks": ks, "protocol": "conch" +
+                                                   ("+limit" if limit_model is not None else ""), **all_res}, indent=2))
+     (out / "config.json").write_text(json.dumps(vars(args), indent=2))
+     runs_dir = Path(args.runs_dir) if args.runs_dir else ckpt_path.parent.parent
+     path = runs_dir / "summary_slide_zs.csv"
+     lim = limit_model is not None
+-    cols = ["run", "ckpt", "split", "bracs_split"] + summary_columns("", ks, lim) + bracs_summary_columns(ks, lim)
++    cols = ["run", "ckpt", "split", "bracs_split", "c16_split"] + summary_columns("", ks, lim) \
++        + bracs_summary_columns(ks, lim) + c16_summary_columns(ks, lim, c16_tasks)
+     append_summary(path, row, cols)
+     print(f"\nsaved results to {out}  (summary row appended to {path})")
+ 
+diff --git a/slide_training/train_limit.py b/slide_training/train_limit.py
+index ecfc572..7be540b 100644
+--- a/slide_training/train_limit.py
++++ b/slide_training/train_limit.py
+@@ -41,6 +41,8 @@ With --bracs-features-dir (+ --bracs-labels or --bracs-wsi-root), BRACS WSI zero
+ test split by default) is monitored the same way, with two protocols (eval_slide_zeroshot.py): CONCH's MI-Zero
+ top-j pooling on the text projection (bracs_zs_<task>_top<j>) and the paper's slide inference, class prompts as
+ attention queries with this run's tau_attn (bracs_zs_<task>_limit); outputs in bracs_zs/epoch<e>/.
++With --c16-features-dir (+ --c16-labels), CAMELYON16 zero-shot (normal / tumor, all 399 slides by default;
++tasks tumor / macro / micro) the same way: c16_zs_<task>_<pooling>[_auc], outputs in c16_zs/epoch<e>/.
+ 
+ Outputs in <runs-dir>/<run-name>_MMDD-HHMM/:
+   config.json, train_log.csv (loss, val retrieval, zero-shot balanced accuracies, ARCH R@k per epoch),
+@@ -84,7 +86,8 @@ from tcga_bags import TCGABags, collate_bags
+ from train_projection import SUMMARY_COLS, add_zs_all_arg, append_summary, patch_summary_cols, zs_flat, arch_retrieval, load_text_encoder, retrieval_metrics, zero_shot
+ from quilt_pairs import QuiltPairs
+ from train_slide_text import evaluate, unique_dir
+-from eval_slide_zeroshot import add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs, load_bracs
++from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, wsi_by_cohort, wsi_requested,
++                                 wsi_summary_columns, wsi_zero_shot)
+ 
+ # TCGA project -> organ (several projects share an organ: those are the hardest negatives)
+ TCGA_ORGAN = {
+@@ -357,11 +360,11 @@ def main():
+     p.add_argument("--allow-cpu", action="store_true")
+     p.add_argument("--runs-dir", default="runs_limit")
+     p.add_argument("--run-name", default=None)
+-    add_bracs_args(p)
+-    p.add_argument("--slide-zs-ks", default="1,5,10,50,100", help="BRACS zero-shot top-j pooling (CONCH protocol)")
++    add_wsi_args(p)
++    p.add_argument("--slide-zs-ks", default="1,5,10,50,100", help="BRACS / CAMELYON16 zero-shot top-j pooling (CONCH protocol)")
+     args = p.parse_args()
+-    if args.bracs_features_dir and not args.txt_model:
+-        raise SystemExit("--bracs-features-dir needs --txt-model (to encode the zero-shot prompts)")
++    if wsi_requested(args) and not args.txt_model:
++        raise SystemExit("--bracs-features-dir / --c16-features-dir need --txt-model (to encode the zero-shot prompts)")
+     if args.test_feats and not args.txt_model:
+         raise SystemExit("--test-feats needs --txt-model (to encode the zero-shot prompts)")
+ 
+@@ -450,10 +453,9 @@ def main():
+           f"loss {args.loss}{'' if args.no_weighting else ' weighted'}", flush=True)
+ 
+     # ------------------------------------------------------------ patch-level monitoring
+-    encoder = load_text_encoder(args.txt_model, device) if (args.test_feats or args.bracs_features_dir) else None
++    encoder = load_text_encoder(args.txt_model, device) if (args.test_feats or wsi_requested(args)) else None
+     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
+-    bracs_tasks = bracs_tasks_of(args)
+-    bracs = load_bracs(args)
++    cohorts = load_wsi_cohorts(args)                     # BRACS / CAMELYON16 (external WSI zero-shot)
+     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
+     txt_model_name = train.txt_model
+ 
+@@ -511,21 +513,18 @@ def main():
+                 out.update({f"{n}_{k}": v for n, r in retr.items() for k, v in r.items() if "R@" in k})
+         return out
+ 
+-    def bracs_eval(epoch):
+-        """BRACS WSI zero-shot, CONCH protocol (text projection) + LIMIT protocol (class prompts as attention
+-        queries, this run's tau_attn), eval_slide_zeroshot.py; monitoring only, never model selection."""
+-        if bracs is None:
++    def wsi_eval(epoch):
++        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (text projection) + LIMIT protocol
++        (class prompts as attention queries, this run's tau_attn), eval_slide_zeroshot.py; outputs in
++        bracs_zs/epoch<e>/, c16_zs/epoch<e>/; monitoring only, never model selection."""
++        if not cohorts:
+             return {}
+         pm, _, _ = projection()
+-        d = run_dir / "bracs_zs" / f"epoch{epoch}"
+-        d.mkdir(parents=True, exist_ok=True)
+-        prompts, was_training = {}, model.training
+-        res = bracs_zero_shot(pm, encoder, bracs, zs_ks, d, bracs_tasks, prompts, limit_model=model,
+-                              limit_prefix=args.limit_prefix == "tissue")
++        was_training = model.training
++        out = wsi_zero_shot(cohorts, pm, encoder, zs_ks, run_dir, f"epoch{epoch}", limit_model=model,
++                            limit_prefix=args.limit_prefix == "tissue")
+         model.train(was_training)
+-        (d / "results.json").write_text(json.dumps(res, indent=2))
+-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+-        return flat_bracs(res)
++        return out
+ 
+     def save(path, epoch, metrics):
+         torch.save({"state_dict": model.state_dict(), "model_cfg": cfg, "epoch": epoch, "val": metrics,
+@@ -549,14 +548,14 @@ def main():
+ 
+     def summarise(prefix, row):
+         keys = ["t2i_R@1", "i2t_R@1", "mean_recall", "quilt_val_mean_recall", "zs_mean", "bracs_zs_7class_top10",
+-                "bracs_zs_7class_limit"]
++                "bracs_zs_7class_limit", "c16_zs_tumor_top10_auc", "c16_zs_tumor_limit_auc"]
+         return prefix + "  " + "  ".join(f"{k} {row[k]:.4f}" for k in keys if k in row)
+ 
+     # ------------------------------------------------------------ epoch 0 = initial model
+     best, best_epoch = -1.0, 0
+     if not args.no_eval_epoch0:
+         print("\nepoch 0 (initial model):", flush=True)
+-        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0), **bracs_eval(0)}
++        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0), **wsi_eval(0)}
+         write_log(row)
+         print(summarise("epoch   0", row), flush=True)
+         if args.select != "last":
+@@ -606,7 +605,7 @@ def main():
+         row = {"epoch": epoch, "loss": float(np.mean(losses)), "neg_weight_mean": float(np.mean(wmeans)),
+                "lr": opt.param_groups[0]["lr"],
+                "epoch_s": round(time.time() - t_ep), "data_wait_s": round(t_data),
+-               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch), **bracs_eval(epoch)}
++               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch), **wsi_eval(epoch)}
+         write_log(row)
+         print(summarise(f"epoch {epoch:3d}  loss {row['loss']:.4f}  time {row['epoch_s']}s", row), flush=True)
+         if args.select == "last" or score(row) > best:
+@@ -620,14 +619,14 @@ def main():
+     test_metrics = evaluate(model, test, device, args.num_workers)
+     final_patch = {}
+     if encoder or args.arch_feats:
+-        print("\nevaluation of the selected checkpoint (patch-level / ARCH / BRACS):", flush=True)
++        print("\nevaluation of the selected checkpoint (patch-level / ARCH / WSI cohorts):", flush=True)
+         final_patch = patch_eval("best")
+-    final_bracs = bracs_eval("best")
++    final_wsi = wsi_eval("best")
+     print(f"selected epoch {best_epoch} ({args.select})\ntest: "
+           + "  ".join(f"{k} {v:.4f}" for k, v in test_metrics.items()), flush=True)
+     (run_dir / "results.json").write_text(json.dumps(
+         {"selected_epoch": best_epoch, "select": args.select, "val": ck["val"], "test": test_metrics,
+-         "patch_eval": final_patch, "bracs_zs": final_bracs, "train_time_s": round(time.time() - t0)}, indent=2, default=float))
++         "patch_eval": final_patch, **wsi_by_cohort(final_wsi), "train_time_s": round(time.time() - t0)}, indent=2, default=float))
+ 
+     summary = {"run": run_dir.name, "init_txt_from": Path(args.init_txt_from).parent.name if args.init_txt_from else "",
+                "negatives": args.negatives, "K": K, "weighted": not args.no_weighting, "loss": args.loss,
+@@ -638,10 +637,10 @@ def main():
+                   if "quilt_val_mean_recall" in ck["val"] else {}),
+                **{f"test_{k}": round(v, 4) for k, v in test_metrics.items()},
+                **{k: round(v, 4) for k, v in final_patch.items()},
+-               **{k: round(v, 4) for k, v in final_bracs.items()}}
++               **{k: round(v, 4) for k, v in final_wsi.items()}}
+     patch_cols = patch_summary_cols(args.zs_all)
+-    fields = [k for k in summary if not k.startswith(("zs_", "arch_", "bracs_zs_"))] + patch_cols \
+-        + bracs_summary_columns(zs_ks, True, bracs_tasks)   # fixed columns across runs
++    fields = [k for k in summary if not k.startswith(("zs_", "arch_", *WSI_PREFIXES))] + patch_cols \
++        + wsi_summary_columns(args, zs_ks, True)   # fixed columns across runs
+     path = Path(args.runs_dir) / "summary_limit.csv"
+     append_summary(path, summary, fields)
+     print(f"saved run to {run_dir}")
+diff --git a/slide_training/train_limit_mix.py b/slide_training/train_limit_mix.py
+index 30ffc44..8e49f66 100644
+--- a/slide_training/train_limit_mix.py
++++ b/slide_training/train_limit_mix.py
+@@ -20,7 +20,7 @@ The text MLP is shared: it is the only trainable part (plus nothing else -- temp
+ Monitoring each epoch (and epoch 0 = initial model): TCGA val retrieval (attention scoring), Quilt val
+ retrieval (held-out Quilt captions), patch zero-shot (BACH/CRC/MHIST/BreakHis), ARCH and, with
+ --bracs-features-dir, BRACS WSI zero-shot (CONCH top-j protocol + LIMIT attention protocol, eval_slide_zeroshot.py,
+-bracs_zs/epoch<e>/). The weighted LIMIT
++bracs_zs/epoch<e>/) and, with --c16-features-dir, CAMELYON16 zero-shot (c16_zs/epoch<e>/). The weighted LIMIT
+ loss is not comparable over time (its weights depend on the current embeddings), so the unweighted loss is
+ logged too.
+ 
+@@ -62,7 +62,8 @@ from train_limit import (BagSampler, LimitModel, attention_stats, calibration_sc
+                          limit_loss, lr_at, negative_weights, organ_of, set_seed, tau_for_target)
+ from train_projection import SUMMARY_COLS, add_zs_all_arg, append_summary, patch_summary_cols, zs_flat, arch_retrieval, load_text_encoder, retrieval_metrics, zero_shot
+ from train_slide_text import evaluate, unique_dir
+-from eval_slide_zeroshot import add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs, load_bracs
++from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, wsi_by_cohort, wsi_requested,
++                                 wsi_summary_columns, wsi_zero_shot)
+ 
+ 
+ def quilt_batches(data, batch_size):
+@@ -126,11 +127,11 @@ def main():
+     p.add_argument("--allow-cpu", action="store_true")
+     p.add_argument("--runs-dir", default="runs_limit")
+     p.add_argument("--run-name", default=None)
+-    add_bracs_args(p)
+-    p.add_argument("--slide-zs-ks", default="1,5,10,50,100", help="BRACS zero-shot top-j pooling (CONCH protocol)")
++    add_wsi_args(p)
++    p.add_argument("--slide-zs-ks", default="1,5,10,50,100", help="BRACS / CAMELYON16 zero-shot top-j pooling (CONCH protocol)")
+     args = p.parse_args()
+-    if args.bracs_features_dir and not args.txt_model:
+-        raise SystemExit("--bracs-features-dir needs --txt-model (to encode the zero-shot prompts)")
++    if wsi_requested(args) and not args.txt_model:
++        raise SystemExit("--bracs-features-dir / --c16-features-dir need --txt-model (to encode the zero-shot prompts)")
+     if args.test_feats and not args.txt_model:
+         raise SystemExit("--test-feats needs --txt-model")
+ 
+@@ -235,10 +236,9 @@ def main():
+           f"Quilt: weight {args.quilt_weight}, batch {args.quilt_batch_size}, T {quilt_T:.4f}", flush=True)
+ 
+     # ------------------------------------------------------------ monitoring
+-    encoder = load_text_encoder(args.txt_model, device) if (args.test_feats or args.bracs_features_dir) else None
++    encoder = load_text_encoder(args.txt_model, device) if (args.test_feats or wsi_requested(args)) else None
+     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
+-    bracs_tasks = bracs_tasks_of(args)
+-    bracs = load_bracs(args)
++    cohorts = load_wsi_cohorts(args)                     # BRACS / CAMELYON16 (external WSI zero-shot)
+     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
+ 
+     def projection():
+@@ -279,21 +279,18 @@ def main():
+         t, q = row.get("mean_recall", -1.0), row.get("quilt_val_mean_recall", -1.0)
+         return {"tcga_val": t, "quilt_val": q, "combined": 0.5 * (t + q), "last": 0.0}[args.select]
+ 
+-    def bracs_eval(epoch):
+-        """BRACS WSI zero-shot, CONCH protocol (text projection) + LIMIT protocol (class prompts as attention
+-        queries, this run's tau_attn), eval_slide_zeroshot.py; monitoring only, never model selection."""
+-        if bracs is None:
++    def wsi_eval(epoch):
++        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (text projection) + LIMIT protocol
++        (class prompts as attention queries, this run's tau_attn), eval_slide_zeroshot.py; outputs in
++        bracs_zs/epoch<e>/, c16_zs/epoch<e>/; monitoring only, never model selection."""
++        if not cohorts:
+             return {}
+         pm, _, _ = projection()
+-        d = run_dir / "bracs_zs" / f"epoch{epoch}"
+-        d.mkdir(parents=True, exist_ok=True)
+-        prompts, was_training = {}, model.training
+-        res = bracs_zero_shot(pm, encoder, bracs, zs_ks, d, bracs_tasks, prompts, limit_model=model,
+-                              limit_prefix=args.limit_prefix == "tissue")
++        was_training = model.training
++        out = wsi_zero_shot(cohorts, pm, encoder, zs_ks, run_dir, f"epoch{epoch}", limit_model=model,
++                            limit_prefix=args.limit_prefix == "tissue")
+         model.train(was_training)
+-        (d / "results.json").write_text(json.dumps(res, indent=2))
+-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+-        return flat_bracs(res)
++        return out
+ 
+     def save(path, epoch, metrics):
+         torch.save({"state_dict": model.state_dict(), "model_cfg": cfg, "epoch": epoch, "val": metrics,
+@@ -315,17 +312,19 @@ def main():
+             w.writerows(log_rows)
+ 
+     def summarise(prefix, row):
+-        keys = ["mean_recall", "quilt_val_mean_recall", "zs_mean", "bracs_zs_7class_top10", "bracs_zs_7class_limit"]
++        keys = ["mean_recall", "quilt_val_mean_recall", "zs_mean", "bracs_zs_7class_top10", "bracs_zs_7class_limit",
++                "c16_zs_tumor_top10_auc", "c16_zs_tumor_limit_auc"]
+         names = {"mean_recall": "tcga_val_recall", "quilt_val_mean_recall": "quilt_val_recall",
+                  "zs_mean": "zs_mean", "bracs_zs_7class_top10": "BRACS-7 top10",
+-                 "bracs_zs_7class_limit": "BRACS-7 limit"}
++                 "bracs_zs_7class_limit": "BRACS-7 limit", "c16_zs_tumor_top10_auc": "C16 AUC top10",
++                 "c16_zs_tumor_limit_auc": "C16 AUC limit"}
+         return prefix + "  " + "  ".join(f"{names[k]} {row[k]:.4f}" for k in keys if k in row)
+ 
+     # ------------------------------------------------------------ epoch 0
+     best, best_epoch = -float("inf"), 0
+     if not args.no_eval_epoch0:
+         print("\nepoch 0 (initial model):", flush=True)
+-        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0), **bracs_eval(0)}
++        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0), **wsi_eval(0)}
+         write_log(row)
+         print(summarise("epoch   0", row), flush=True)
+         if args.select != "last":
+@@ -382,7 +381,7 @@ def main():
+         row = {"epoch": epoch, "loss_limit": float(np.mean(lim)), "loss_limit_unweighted": float(np.mean(lim_u)),
+                "loss_quilt": float(np.mean(qls)), "neg_weight_mean": float(np.mean(wmeans)),
+                "lr": opt.param_groups[0]["lr"], "epoch_s": round(time.time() - t_ep), "data_wait_s": round(t_data),
+-               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch), **bracs_eval(epoch)}
++               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch), **wsi_eval(epoch)}
+         write_log(row)
+         print(summarise(f"epoch {epoch:3d}  limit {row['loss_limit']:.4f} (unw. {row['loss_limit_unweighted']:.4f})  "
+                         f"quilt {row['loss_quilt']:.4f}  time {row['epoch_s']}s", row), flush=True)
+@@ -397,14 +396,14 @@ def main():
+     test_metrics = evaluate(model, test, device, args.num_workers)
+     final_patch = {}
+     if encoder or args.arch_feats:
+-        print("\nevaluation of the selected checkpoint (patch-level / ARCH / BRACS):", flush=True)
++        print("\nevaluation of the selected checkpoint (patch-level / ARCH / WSI cohorts):", flush=True)
+         final_patch = patch_eval("best")
+-    final_bracs = bracs_eval("best")
++    final_wsi = wsi_eval("best")
+     print(f"selected epoch {best_epoch} ({args.select})\ntest: "
+           + "  ".join(f"{k} {v:.4f}" for k, v in test_metrics.items()), flush=True)
+     (run_dir / "results.json").write_text(json.dumps(
+         {"selected_epoch": best_epoch, "select": args.select, "val": ck["val"], "test": test_metrics,
+-         "patch_eval": final_patch, "bracs_zs": final_bracs, "train_time_s": round(time.time() - t0)}, indent=2, default=float))
++         "patch_eval": final_patch, **wsi_by_cohort(final_wsi), "train_time_s": round(time.time() - t0)}, indent=2, default=float))
+ 
+     summary = {"run": run_dir.name, "init_txt_from": Path(args.init_txt_from).parent.name if args.init_txt_from else "",
+                "quilt_weight": args.quilt_weight, "quilt_batch_size": args.quilt_batch_size,
+@@ -414,10 +413,10 @@ def main():
+                "selected_epoch": best_epoch, "quilt_val_mean_recall": round(ck["val"].get("quilt_val_mean_recall", -1), 4),
+                **{f"test_{k}": round(v, 4) for k, v in test_metrics.items()},
+                **{k: round(v, 4) for k, v in final_patch.items()},
+-               **{k: round(v, 4) for k, v in final_bracs.items()}}
++               **{k: round(v, 4) for k, v in final_wsi.items()}}
+     patch_cols = patch_summary_cols(args.zs_all)
+-    fields = [k for k in summary if not k.startswith(("zs_", "arch_", "bracs_zs_"))] + patch_cols \
+-        + bracs_summary_columns(zs_ks, True, bracs_tasks)
++    fields = [k for k in summary if not k.startswith(("zs_", "arch_", *WSI_PREFIXES))] + patch_cols \
++        + wsi_summary_columns(args, zs_ks, True)
+     path = Path(args.runs_dir) / "summary_limit_mix.csv"
+     append_summary(path, summary, fields)
+     print(f"saved run to {run_dir}")
+diff --git a/slide_training/train_o1b_em.py b/slide_training/train_o1b_em.py
+index 47ded46..aa52fde 100644
+--- a/slide_training/train_o1b_em.py
++++ b/slide_training/train_o1b_em.py
+@@ -48,7 +48,8 @@ Monitoring at round 0 (initial model) and after every round:
+   validation sentences: NULL rate with the same rule, and AUC own-slide vs decoy-slide (best-patch score)
+   against other-organ and same-organ decoys; Quilt val retrieval; patch zero-shot (BACH/CRC/MHIST/
+   BreakHis) + ARCH; slide-level zero-shot on validation slides (eval_slide_zeroshot.py, CONCH MI-Zero protocol; on the
+-  cache); with --bracs-features-dir also BRACS WSI zero-shot (3 / 7 classes, official test split; bracs_zs/).
++  cache); with --bracs-features-dir also BRACS WSI zero-shot (3 / 7 classes, official test split; bracs_zs/),
++  with --c16-features-dir (+ --c16-labels) CAMELYON16 zero-shot (normal / tumor, 399 slides by default; c16_zs/).
+   Model selection (--select): quilt_val (default) = Quilt validation retrieval (mean recall; --pairs is loaded
+   for it even with --quilt-weight 0); combined = mean(val AUC same-organ, Quilt val mean recall); val_auc; last.
+   Validation splits only, never the benchmarks.
+@@ -84,8 +85,8 @@ import torch.nn.functional as F
+ from torch.utils.data import DataLoader, Dataset
+ 
+ from eval_slide_zeroshot import flat as flat_slide_zs
+-from eval_slide_zeroshot import (add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs,
+-                                 load_bracs, slide_zero_shot)
++from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, slide_zero_shot, wsi_summary_columns,
++                                 wsi_zero_shot)
+ 
+ import pathlib, sys  # noqa: E401  (shared modules live in ../utils)
+ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "utils"))
+@@ -554,7 +555,7 @@ def main():
+     p.add_argument("--allow-cpu", action="store_true")
+     p.add_argument("--runs-dir", default="runs_o1b")
+     p.add_argument("--run-name", default=None)
+-    add_bracs_args(p)
++    add_wsi_args(p)
+     args = p.parse_args()
+     if args.test_feats and not args.txt_model:
+         raise SystemExit("--test-feats needs --txt-model")
+@@ -716,8 +717,7 @@ def main():
+     encoder = load_text_encoder(args.txt_model, device) if args.txt_model else None
+     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
+     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
+-    bracs_tasks = bracs_tasks_of(args)
+-    bracs = load_bracs(args) if encoder is not None and not args.no_slide_zs else None
++    cohorts = load_wsi_cohorts(args) if encoder is not None and not args.no_slide_zs else {}   # BRACS / CAMELYON16
+     val_samplers = {m: DecoySampler(idx["val"], organs, m, args.n_decoys, args.seed + 1, bags.projects)
+                     for m in ("other-organ", "same-organ", "same-organ-xproj")}
+     same_mode = {"other-project": "same-organ-xproj", "any": "same-organ"}.get(args.same_decoys)
+@@ -797,23 +797,17 @@ def main():
+         names = [("val_auc_other", "val AUC other"), ("val_auc_same", "same"), ("val_auc_xproj", "other-project"), ("val_null_rate", "val NULL"),
+                  ("quilt_val_mean_recall", "quilt val R"), ("zs_mean", "patch zs (mean of 7)"),
+                  ("slide_zs_val_mean_top10", "slide zs (top10)"),
+-                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7")]
++                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7"),
++                 ("c16_zs_tumor_top10_auc", "C16 AUC (top10)"), ("c16_zs_micro_top10_auc", "micro")]
+         return prefix + "  " + "  ".join(f"{n} {row[k]:.4f}" for k, n in names if k in row)
+ 
+-    def bracs_zs(tag):
+-        """BRACS WSI zero-shot (CONCH protocol, eval_slide_zeroshot.py); monitoring only, never model selection."""
+-        if bracs is None:
+-            return {}
+-        d = run_dir / "bracs_zs" / f"round{tag}"
+-        d.mkdir(parents=True, exist_ok=True)
+-        prompts = {}
+-        res = bracs_zero_shot(model, encoder, bracs, zs_ks, d, bracs_tasks, prompts)
+-        (d / "results.json").write_text(json.dumps(res, indent=2))
+-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+-        return flat_bracs(res)
++    def wsi_zs(tag):
++        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (eval_slide_zeroshot.py); outputs in
++        bracs_zs/round<n>/, c16_zs/round<n>/; monitoring only, never model selection."""
++        return wsi_zero_shot(cohorts, model, encoder, zs_ks, run_dir, f"round{tag}") if cohorts else {}
+ 
+     def evaluate_round(rnd):
+-        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **bracs_zs(rnd)}
++        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **wsi_zs(rnd)}
+ 
+     # ------------------------------------------------------------ round 0
+     print("\nround 0 (initial model):", flush=True)
+@@ -1007,7 +1001,7 @@ def main():
+     ck = torch.load(run_dir / "model_best.pt", map_location=device)
+     model.load_state_dict(ck["state_dict"])
+     print(f"\nselected round {best_round} ({args.select}); final evaluation:", flush=True)
+-    final = {**patch_eval("best"), **slide_zs("test", "best"), **bracs_zs("best")}
++    final = {**patch_eval("best"), **slide_zs("test", "best"), **wsi_zs("best")}
+     (run_dir / "results.json").write_text(json.dumps(
+         {"selected_round": best_round, "select": args.select, "val": ck["val"], "final": final,
+          "train_time_s": round(time.time() - t_start)}, indent=2, default=float))
+@@ -1029,10 +1023,10 @@ def main():
+     patch_cols = patch_summary_cols(args.zs_all)
+     slide_cols = [f"slide_zs_test_{t}_{'mean' if k == 0 else f'top{k}'}" for t in ("lung", "kidney", "brain",
+                                                                                     "pancancer", "mean") for k in zs_ks]
+-    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", "bracs_zs_", "quilt_val_i", "quilt_val_t"))]
++    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", *WSI_PREFIXES, "quilt_val_i", "quilt_val_t"))]
+     path = Path(args.runs_dir) / "summary_o1b.csv"
+     append_summary(path, summary,
+-                   base + patch_cols + slide_cols + bracs_summary_columns(zs_ks, False, bracs_tasks))
++                   base + patch_cols + slide_cols + wsi_summary_columns(args, zs_ks, False))
+     print(f"saved run to {run_dir}")
+ 
+ 
+diff --git a/slide_training/train_o1b_otnce.py b/slide_training/train_o1b_otnce.py
+index c9764c9..0b12f33 100644
+--- a/slide_training/train_o1b_otnce.py
++++ b/slide_training/train_o1b_otnce.py
+@@ -99,8 +99,8 @@ import torch
+ import torch.nn.functional as F
+ 
+ from eval_slide_zeroshot import flat as flat_slide_zs
+-from eval_slide_zeroshot import (add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs,
+-                                 load_bracs, slide_zero_shot)
++from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, slide_zero_shot, wsi_summary_columns,
++                                 wsi_zero_shot)
+ from train_o1b_em import (DecoySampler, build_cache, build_concepts, e_step, encode_sentences, write_concepts)
+ from train_o1b_pot import calibrate_lambda, sinkhorn_partial
+ 
+@@ -468,7 +468,7 @@ def main():
+     p.add_argument("--allow-cpu", action="store_true")
+     p.add_argument("--runs-dir", default="runs_o1b")
+     p.add_argument("--run-name", default=None)
+-    add_bracs_args(p)
++    add_wsi_args(p)
+     args = p.parse_args()
+     if args.test_feats and not args.txt_model:
+         raise SystemExit("--test-feats needs --txt-model")
+@@ -638,8 +638,7 @@ def main():
+     encoder = load_text_encoder(args.txt_model, device) if args.txt_model else None
+     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
+     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
+-    bracs_tasks = bracs_tasks_of(args)
+-    bracs = load_bracs(args) if encoder is not None and not args.no_slide_zs else None
++    cohorts = load_wsi_cohorts(args) if encoder is not None and not args.no_slide_zs else {}   # BRACS / CAMELYON16
+     val_samplers = {m: DecoySampler(idx["val"], organs, m, args.n_decoys, args.seed + 1, bags.projects)
+                     for m in ("other-organ", "same-organ")}
+     calib_rng = np.random.default_rng(args.seed + 2)
+@@ -765,20 +764,13 @@ def main():
+         (d / "results.json").write_text(json.dumps(res, indent=2))
+         return {k.replace("slide_zs_", f"slide_zs_{split_name}_"): v for k, v in flat_slide_zs(res).items()}
+ 
+-    def bracs_zs(tag):
+-        """BRACS WSI zero-shot (CONCH protocol); monitoring only, never model selection."""
+-        if bracs is None:
+-            return {}
+-        d = run_dir / "bracs_zs" / f"epoch{tag}"
+-        d.mkdir(parents=True, exist_ok=True)
+-        prompts = {}
+-        res = bracs_zero_shot(model, encoder, bracs, zs_ks, d, bracs_tasks, prompts)
+-        (d / "results.json").write_text(json.dumps(res, indent=2))
+-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+-        return flat_bracs(res)
++    def wsi_zs(tag):
++        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (eval_slide_zeroshot.py); outputs in
++        bracs_zs/epoch<n>/, c16_zs/epoch<n>/; monitoring only, never model selection."""
++        return wsi_zero_shot(cohorts, model, encoder, zs_ks, run_dir, f"epoch{tag}") if cohorts else {}
+ 
+     def evaluate_epoch(ep):
+-        return {**val_stats(), **patch_eval(ep), **slide_zs("val", ep), **bracs_zs(ep)}
++        return {**val_stats(), **patch_eval(ep), **slide_zs("val", ep), **wsi_zs(ep)}
+ 
+     def score(row):
+         t1, q = row.get("val_ot_top1", -1.0), row.get("quilt_val_mean_recall", -1.0)
+@@ -813,7 +805,8 @@ def main():
+                  ("val_auc_other", "val AUC other"), ("val_auc_same", "same"),
+                  ("quilt_val_mean_recall", "quilt val R"), ("zs_mean", "patch zs (mean of 7)"),
+                  ("slide_zs_val_mean_top10", "slide zs (top10)"),
+-                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7")]
++                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7"),
++                 ("c16_zs_tumor_top10_auc", "C16 AUC (top10)"), ("c16_zs_micro_top10_auc", "micro")]
+         return prefix + "  " + "  ".join(f"{n} {row[k]:.4f}" for k, n in names if k in row)
+ 
+     # ------------------------------------------------------------ lambda and temperature, then epoch 0
+@@ -892,7 +885,7 @@ def main():
+     ck = torch.load(run_dir / "model_best.pt", map_location=device)
+     model.load_state_dict(ck["state_dict"])
+     print(f"\nselected epoch {best_epoch} ({args.select}); final evaluation:", flush=True)
+-    final = {**patch_eval("best"), **slide_zs("test", "best"), **bracs_zs("best")}
++    final = {**patch_eval("best"), **slide_zs("test", "best"), **wsi_zs("best")}
+     (run_dir / "results.json").write_text(json.dumps(
+         {"selected_epoch": best_epoch, "select": args.select, "val": ck["val"], "final": final,
+          "train_time_s": round(time.time() - t_start)}, indent=2, default=float))
+@@ -915,10 +908,10 @@ def main():
+     patch_cols = patch_summary_cols(args.zs_all)
+     slide_cols = [f"slide_zs_test_{t}_{'mean' if k == 0 else f'top{k}'}" for t in ("lung", "kidney", "brain",
+                                                                                    "pancancer", "mean") for k in zs_ks]
+-    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", "bracs_zs_", "quilt_val_i",
++    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", *WSI_PREFIXES, "quilt_val_i",
+                                                     "quilt_val_t"))]
+     append_summary(Path(args.runs_dir) / "summary_o1b_otnce.csv", summary,
+-                   base + patch_cols + slide_cols + bracs_summary_columns(zs_ks, False, bracs_tasks))
++                   base + patch_cols + slide_cols + wsi_summary_columns(args, zs_ks, False))
+     print(f"saved run to {run_dir}")
+ 
+ 
+diff --git a/slide_training/train_o1b_pot.py b/slide_training/train_o1b_pot.py
+index f9c13c1..f7ee535 100644
+--- a/slide_training/train_o1b_pot.py
++++ b/slide_training/train_o1b_pot.py
+@@ -68,8 +68,8 @@ import torch
+ import torch.nn.functional as F
+ 
+ from eval_slide_zeroshot import flat as flat_slide_zs
+-from eval_slide_zeroshot import (add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs,
+-                                 load_bracs, slide_zero_shot)
++from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, slide_zero_shot, wsi_summary_columns,
++                                 wsi_zero_shot)
+ from train_o1b_em import (DecoySampler, add_reliability_args, build_cache, build_concepts, e_step, encode_sentences,
+                           fdr_select, intra_logits, intra_pool, make_epoch_batches, rule_select, write_concepts)
+ from train_o1b_soft import soft_pos_nce, weight_mask
+@@ -439,7 +439,7 @@ def main():
+     p.add_argument("--allow-cpu", action="store_true")
+     p.add_argument("--runs-dir", default="runs_o1b")
+     p.add_argument("--run-name", default=None)
+-    add_bracs_args(p)
++    add_wsi_args(p)
+     args = p.parse_args()
+     if args.test_feats and not args.txt_model:
+         raise SystemExit("--test-feats needs --txt-model")
+@@ -592,8 +592,7 @@ def main():
+     encoder = load_text_encoder(args.txt_model, device) if args.txt_model else None
+     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
+     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
+-    bracs_tasks = bracs_tasks_of(args)
+-    bracs = load_bracs(args) if encoder is not None and not args.no_slide_zs else None
++    cohorts = load_wsi_cohorts(args) if encoder is not None and not args.no_slide_zs else {}   # BRACS / CAMELYON16
+     same_mode = {"other-project": "same-organ-xproj", "any": "same-organ"}.get(args.same_decoys)
+     val_same = DecoySampler(idx["val"], organs, same_mode, args.n_same_decoys, args.seed + 6, bags.projects) \
+         if same_mode else None
+@@ -698,23 +697,17 @@ def main():
+         names = [("val_auc_other", "val AUC other"), ("val_auc_same", "same"), ("val_auc_xproj", "other-project"), ("val_null_rate", "val soft NULL"),
+                  ("quilt_val_mean_recall", "quilt val R"), ("zs_mean", "patch zs (mean of 7)"),
+                  ("slide_zs_val_mean_top10", "slide zs (top10)"),
+-                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7")]
++                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7"),
++                 ("c16_zs_tumor_top10_auc", "C16 AUC (top10)"), ("c16_zs_micro_top10_auc", "micro")]
+         return prefix + "  " + "  ".join(f"{n} {row[k]:.4f}" for k, n in names if k in row)
+ 
+-    def bracs_zs(tag):
+-        """BRACS WSI zero-shot (CONCH protocol, eval_slide_zeroshot.py); monitoring only, never model selection."""
+-        if bracs is None:
+-            return {}
+-        d = run_dir / "bracs_zs" / f"round{tag}"
+-        d.mkdir(parents=True, exist_ok=True)
+-        prompts = {}
+-        res = bracs_zero_shot(model, encoder, bracs, zs_ks, d, bracs_tasks, prompts)
+-        (d / "results.json").write_text(json.dumps(res, indent=2))
+-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+-        return flat_bracs(res)
++    def wsi_zs(tag):
++        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (eval_slide_zeroshot.py); outputs in
++        bracs_zs/round<n>/, c16_zs/round<n>/; monitoring only, never model selection."""
++        return wsi_zero_shot(cohorts, model, encoder, zs_ks, run_dir, f"round{tag}") if cohorts else {}
+ 
+     def evaluate_round(rnd):
+-        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **bracs_zs(rnd)}
++        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **wsi_zs(rnd)}
+ 
+     # ------------------------------------------------------------ round 0
+     print("\nround 0 (initial model):", flush=True)
+@@ -920,7 +913,7 @@ def main():
+     ck = torch.load(run_dir / "model_best.pt", map_location=device)
+     model.load_state_dict(ck["state_dict"])
+     print(f"\nselected round {best_round} ({args.select}); final evaluation:", flush=True)
+-    final = {**patch_eval("best"), **slide_zs("test", "best"), **bracs_zs("best")}
++    final = {**patch_eval("best"), **slide_zs("test", "best"), **wsi_zs("best")}
+     (run_dir / "results.json").write_text(json.dumps(
+         {"selected_round": best_round, "select": args.select, "val": ck["val"], "final": final,
+          "train_time_s": round(time.time() - t_start)}, indent=2, default=float))
+@@ -947,9 +940,9 @@ def main():
+     patch_cols = patch_summary_cols(args.zs_all)
+     slide_cols = [f"slide_zs_test_{t}_{'mean' if k == 0 else f'top{k}'}" for t in ("lung", "kidney", "brain",
+                                                                                     "pancancer", "mean") for k in zs_ks]
+-    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", "bracs_zs_", "quilt_val_i", "quilt_val_t"))]
++    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", *WSI_PREFIXES, "quilt_val_i", "quilt_val_t"))]
+     append_summary(Path(args.runs_dir) / "summary_o1b_pot.csv", summary,
+-                   base + patch_cols + slide_cols + bracs_summary_columns(zs_ks, False, bracs_tasks))
++                   base + patch_cols + slide_cols + wsi_summary_columns(args, zs_ks, False))
+     print(f"saved run to {run_dir}")
+ 
+ 
+diff --git a/slide_training/train_o1b_soft.py b/slide_training/train_o1b_soft.py
+index 7d2749f..f9f1250 100644
+--- a/slide_training/train_o1b_soft.py
++++ b/slide_training/train_o1b_soft.py
+@@ -64,8 +64,8 @@ import torch
+ import torch.nn.functional as F
+ 
+ from eval_slide_zeroshot import flat as flat_slide_zs
+-from eval_slide_zeroshot import (add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs,
+-                                 load_bracs, slide_zero_shot)
++from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, slide_zero_shot, wsi_summary_columns,
++                                 wsi_zero_shot)
+ from train_o1b_em import (DecoySampler, add_reliability_args, build_cache, build_concepts, encode_sentences,
+                           fdr_select, intra_logits, intra_pool, make_epoch_batches, write_concepts)
+ 
+@@ -308,7 +308,7 @@ def main():
+     p.add_argument("--allow-cpu", action="store_true")
+     p.add_argument("--runs-dir", default="runs_o1b")
+     p.add_argument("--run-name", default=None)
+-    add_bracs_args(p)
++    add_wsi_args(p)
+     args = p.parse_args()
+     if args.test_feats and not args.txt_model:
+         raise SystemExit("--test-feats needs --txt-model")
+@@ -459,8 +459,7 @@ def main():
+     encoder = load_text_encoder(args.txt_model, device) if args.txt_model else None
+     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
+     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
+-    bracs_tasks = bracs_tasks_of(args)
+-    bracs = load_bracs(args) if encoder is not None and not args.no_slide_zs else None
++    cohorts = load_wsi_cohorts(args) if encoder is not None and not args.no_slide_zs else {}   # BRACS / CAMELYON16
+     val_samplers = {m: DecoySampler(idx["val"], organs, m, args.n_decoys, args.seed + 1, bags.projects)
+                     for m in ("other-organ", "same-organ", "same-organ-xproj")}
+     same_mode = {"other-project": "same-organ-xproj", "any": "same-organ"}.get(args.same_decoys)
+@@ -541,23 +540,17 @@ def main():
+         names = [("val_auc_other", "val AUC other"), ("val_auc_same", "same"), ("val_auc_xproj", "other-project"), ("val_null_rate", "val soft NULL"),
+                  ("quilt_val_mean_recall", "quilt val R"), ("zs_mean", "patch zs (mean of 7)"),
+                  ("slide_zs_val_mean_top10", "slide zs (top10)"),
+-                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7")]
++                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7"),
++                 ("c16_zs_tumor_top10_auc", "C16 AUC (top10)"), ("c16_zs_micro_top10_auc", "micro")]
+         return prefix + "  " + "  ".join(f"{n} {row[k]:.4f}" for k, n in names if k in row)
+ 
+-    def bracs_zs(tag):
+-        """BRACS WSI zero-shot (CONCH protocol, eval_slide_zeroshot.py); monitoring only, never model selection."""
+-        if bracs is None:
+-            return {}
+-        d = run_dir / "bracs_zs" / f"round{tag}"
+-        d.mkdir(parents=True, exist_ok=True)
+-        prompts = {}
+-        res = bracs_zero_shot(model, encoder, bracs, zs_ks, d, bracs_tasks, prompts)
+-        (d / "results.json").write_text(json.dumps(res, indent=2))
+-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
+-        return flat_bracs(res)
++    def wsi_zs(tag):
++        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (eval_slide_zeroshot.py); outputs in
++        bracs_zs/round<n>/, c16_zs/round<n>/; monitoring only, never model selection."""
++        return wsi_zero_shot(cohorts, model, encoder, zs_ks, run_dir, f"round{tag}") if cohorts else {}
+ 
+     def evaluate_round(rnd):
+-        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **bracs_zs(rnd)}
++        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **wsi_zs(rnd)}
+ 
+     # ------------------------------------------------------------ round 0
+     print("\nround 0 (initial model):", flush=True)
+@@ -746,7 +739,7 @@ def main():
+     ck = torch.load(run_dir / "model_best.pt", map_location=device)
+     model.load_state_dict(ck["state_dict"])
+     print(f"\nselected round {best_round} ({args.select}); final evaluation:", flush=True)
+-    final = {**patch_eval("best"), **slide_zs("test", "best"), **bracs_zs("best")}
++    final = {**patch_eval("best"), **slide_zs("test", "best"), **wsi_zs("best")}
+     (run_dir / "results.json").write_text(json.dumps(
+         {"selected_round": best_round, "select": args.select, "val": ck["val"], "final": final,
+          "train_time_s": round(time.time() - t_start)}, indent=2, default=float))
+@@ -773,9 +766,9 @@ def main():
+     patch_cols = patch_summary_cols(args.zs_all)
+     slide_cols = [f"slide_zs_test_{t}_{'mean' if k == 0 else f'top{k}'}" for t in ("lung", "kidney", "brain",
+                                                                                     "pancancer", "mean") for k in zs_ks]
+-    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", "bracs_zs_", "quilt_val_i", "quilt_val_t"))]
++    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", *WSI_PREFIXES, "quilt_val_i", "quilt_val_t"))]
+     append_summary(Path(args.runs_dir) / "summary_o1b_soft.csv", summary,
+-                   base + patch_cols + slide_cols + bracs_summary_columns(zs_ks, False, bracs_tasks))
++                   base + patch_cols + slide_cols + wsi_summary_columns(args, zs_ks, False))
+     print(f"saved run to {run_dir}")
+ 
+ 
+diff --git a/utils/camelyon16_wsi.py b/utils/camelyon16_wsi.py
+new file mode 100644
+index 0000000..8550ff5
+--- /dev/null
++++ b/utils/camelyon16_wsi.py
+@@ -0,0 +1,215 @@
++"""
++CAMELYON16 whole-slide images (sentinel lymph nodes, breast cancer metastases): labels, lesion stage and UNI2-h bags,
++for eval_slide_zeroshot.py (zero-shot) and the trainers that monitor it.
++
++Labels come from an annotation CSV with one row per slide, e.g. /scratch/natgill/camelyon16/CAMELYON16.csv:
++    required  WSI (or slide_id / case_id), GT (Normal / Tumor)
++    optional  lesion_stage (macro / micro / ITC), tumor_area_pct, max_lesion_diam_mm, n_lesions, split (train / test)
++Split: the 'split' column if there is one, else the slide name (normal_* / tumor_* = official training set,
++test_* = official test set). The full set is 399 slides: 270 training (159 normal, 111 tumor) + 129 test (80 / 49).
++The lesion stage of that CSV comes from the largest lesion's diameter (ITC < 0.2 mm <= micro <= 2 mm < macro); it
++does not match the official reference.csv Macro / Micro labels of the test set exactly.
++
++Tasks (binary; classes normal / tumor, class 1 = tumor so the binary ROC AUC scores p(tumor)):
++    tumor   every slide
++    macro   normal slides + tumor slides whose largest lesion is a macrometastasis
++    micro   normal slides + tumor slides whose largest lesion is a micrometastasis
++    itc     normal slides + tumor slides with isolated tumour cells only
++A tumor slide without a stage enters 'tumor' only.
++
++    from camelyon16_wsi import Camelyon16WSI
++    ds = Camelyon16WSI(features_dir, labels="CAMELYON16.csv", split="all").load()   # load(): fp16 bags in RAM
++    for slide_id, patches in ds:                                                    # patches [N, 1536] fp16
++        ...
++"""
++import csv
++import math
++import time
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++from bracs_wsi import feature_files, read_bag
++
++CLASS_NAMES = ["normal", "tumor"]
++STAGES = ["macro", "micro", "itc"]
++TASKS = ("tumor", "macro", "micro", "itc")
++SPLITS = {"train": "train", "training": "train", "test": "test", "testing": "test"}
++_GT = {"normal": "normal", "negative": "normal", "0": "normal",
++       "tumor": "tumor", "tumour": "tumor", "positive": "tumor", "1": "tumor"}
++_STAGE = {"macro": "macro", "macrometastasis": "macro", "micro": "micro", "micrometastasis": "micro",
++          "itc": "itc", "": ""}
++
++
++def norm_id(s):
++    """'Test_001.tif' / ' test_001 ' -> 'test_001' (slide ids are matched case-insensitively)."""
++    s = str(s).strip()
++    for ext in (".tif", ".tiff", ".svs", ".npy", ".h5"):
++        if s.lower().endswith(ext):
++            s = s[:-len(ext)]
++    return s.lower()
++
++
++def split_of_name(slide_id):
++    s = slide_id.lower()
++    if s.startswith("test"):
++        return "test"
++    if s.startswith(("normal", "tumor")):
++        return "train"
++    return None
++
++
++def _float(x):
++    try:
++        return float(x)
++    except (TypeError, ValueError):
++        return math.nan
++
++
++# ----------------------------------------------------------------------------- labels
++def read_labels(path):
++    """Annotation CSV -> rows {slide_id, label (normal|tumor), split (train|test), stage (macro|micro|itc|''),
++    tumor_area_pct, max_lesion_diam_mm, n_lesions}."""
++    with open(path, newline="") as fh:
++        reader = csv.DictReader(fh)
++        cols = {c.strip().lower(): c for c in (reader.fieldnames or [])}
++        id_col = next((cols[c] for c in ("wsi", "slide_id", "case_id", "slide") if c in cols), None)
++        gt_col = next((cols[c] for c in ("gt", "label") if c in cols), None)
++        if id_col is None or gt_col is None:
++            raise ValueError(f"{path}: needs a slide column (WSI / slide_id / case_id) and a label column (GT / label); "
++                             f"has {reader.fieldnames}")
++        rows, seen, warn = [], set(), []
++        for r in reader:
++            if not (r.get(id_col) or "").strip():
++                continue
++            sid = norm_id(r[id_col])
++            if sid in seen:
++                raise ValueError(f"{path}: slide {sid} appears twice")
++            seen.add(sid)
++            label = _GT.get(str(r[gt_col]).strip().lower())
++            if label is None:
++                raise ValueError(f"{path}: unknown label {r[gt_col]!r} for {sid} (expected Normal / Tumor)")
++            split = SPLITS.get(str(r.get(cols["split"], "")).strip().lower()) if "split" in cols else None
++            split = split or split_of_name(sid)
++            stage_raw = str(r.get(cols["lesion_stage"], "") or "").strip().lower() if "lesion_stage" in cols else ""
++            stage = _STAGE.get(stage_raw)
++            if stage is None:
++                raise ValueError(f"{path}: unknown lesion_stage {stage_raw!r} for {sid} (expected macro / micro / ITC)")
++            if label == "normal" and stage:
++                warn.append(f"{sid}: normal slide with lesion stage {stage!r} (stage ignored)")
++                stage = ""
++            rows.append({"slide_id": sid, "label": label, "split": split, "stage": stage,
++                         "tumor_area_pct": _float(r.get(cols.get("tumor_area_pct", ""), None)),
++                         "max_lesion_diam_mm": _float(r.get(cols.get("max_lesion_diam_mm", ""), None)),
++                         "n_lesions": _float(r.get(cols.get("n_lesions", ""), None))})
++    no_split = [r["slide_id"] for r in rows if r["split"] is None]
++    if no_split:
++        warn.append(f"{len(no_split)} slides with no split (no 'split' column, name not normal_/tumor_/test_): "
++                    f"{no_split[:3]}; they are kept for --c16-split all only")
++    no_stage = [r["slide_id"] for r in rows if r["label"] == "tumor" and not r["stage"]]
++    if no_stage and "lesion_stage" in cols:
++        warn.append(f"{len(no_stage)} tumor slides without lesion_stage (task 'tumor' only): {no_stage[:3]}")
++    for w in warn:
++        print(f"[c16] warning: {w}", flush=True)
++    return rows
++
++
++def read_slide_list(path):
++    """Slide ids from a text file (one per line) or a CSV with a slide_id / WSI / case_id column."""
++    lines = [l for l in Path(path).read_text().splitlines() if l.strip()]
++    if not lines:
++        return set()
++    head = [c.strip().lower() for c in lines[0].split(",")]
++    col = next((head.index(c) for c in ("slide_id", "wsi", "case_id", "slide") if c in head), None)
++    if col is not None:
++        return {norm_id(l.split(",")[col]) for l in lines[1:] if l.split(",")[col].strip()}
++    return {norm_id(l.split(",")[0]) for l in lines}
++
++
++# ----------------------------------------------------------------------------- dataset
++class Camelyon16WSI:
++    """Labelled CAMELYON16 slides of one split that have a feature file. Iterating yields (slide_id, patches fp16)."""
++
++    def __init__(self, features_dir, labels, split="all", slide_list=None, verbose=True):
++        rows = read_labels(labels)
++        self.all_rows = rows
++        if split != "all":
++            rows = [r for r in rows if r["split"] == split]
++        self.unknown_listed = []
++        if slide_list:
++            keep = read_slide_list(slide_list)
++            self.unknown_listed = sorted(keep - {r["slide_id"] for r in rows})
++            rows = [r for r in rows if r["slide_id"] in keep]
++            if self.unknown_listed and verbose:
++                print(f"[c16] {len(self.unknown_listed)} slides of {slide_list} are not in split {split} of {labels}: "
++                      f"{self.unknown_listed[:5]}", flush=True)
++        ext = feature_files(features_dir)
++        stem = {s.lower(): s for s in ext}                       # file names keep their case
++        self.missing = [r["slide_id"] for r in rows if r["slide_id"] not in stem]
++        rows = [r for r in rows if r["slide_id"] in stem]
++        self.features_dir, self.split, self.rows = features_dir, split, rows
++        self.files = {r["slide_id"]: (stem[r["slide_id"]], ext[stem[r["slide_id"]]]) for r in rows}
++        self.slide_ids = [r["slide_id"] for r in rows]
++        self.meta = {r["slide_id"]: r for r in rows}
++        self.cache = {}
++        if verbose:
++            print(f"[c16] split {split}: {len(rows)} slides with features ({self.describe()})"
++                  + (f"; {len(self.missing)} without features: {self.missing[:5]}" if self.missing else ""), flush=True)
++
++    def describe(self, ids=None):
++        rows = [self.meta[s] for s in ids] if ids is not None else self.rows
++        lab = [r["label"] for r in rows]
++        st = [r["stage"] for r in rows if r["label"] == "tumor"]
++        parts = [f"normal {lab.count('normal')}", f"tumor {lab.count('tumor')}: " +
++                 ", ".join(f"{s} {st.count(s)}" for s in STAGES)]
++        if st.count(""):
++            parts[-1] += f", no stage {st.count('')}"
++        splits = sorted({r["split"] or "?" for r in rows})
++        if len(splits) > 1:
++            parts.append(" / ".join(f"{s} {sum(1 for r in rows if (r['split'] or '?') == s)}" for s in splits))
++        return "; ".join(parts)
++
++    def __len__(self):
++        return len(self.rows)
++
++    def labels(self, task="tumor"):
++        """Class name ('normal' | 'tumor') of every slide (the label does not depend on the task)."""
++        return [r["label"] for r in self.rows]
++
++    def in_task(self, slide_id, task):
++        """Does the slide enter `task`? 'tumor': every slide; 'macro' / 'micro' / 'itc': normal slides and the tumor
++        slides of that stage."""
++        r = self.meta[slide_id]
++        return task == "tumor" or r["label"] == "normal" or r["stage"] == task
++
++    def task_counts(self, task, ids=None):
++        ids = self.slide_ids if ids is None else ids
++        lab = [self.meta[s]["label"] for s in ids if self.in_task(s, task)]
++        return lab.count("normal"), lab.count("tumor")
++
++    def _read(self, slide_id):
++        stem, ext = self.files[slide_id]
++        return read_bag(self.features_dir, stem, ext)
++
++    def get(self, slide_id):
++        if slide_id in self.cache:
++            return self.cache[slide_id]
++        return self._read(slide_id)
++
++    def load(self, workers=8, verbose=True):
++        """Cache every bag in RAM (fp16, read with `workers` threads): the evaluation can then run every epoch without
++        touching the disk. The full 399 slides take ~20 GB with UNI2-h at 20x / 256 px."""
++        t0 = time.time()
++        todo = [s for s in self.slide_ids if s not in self.cache]
++        with ThreadPoolExecutor(max(1, workers)) as ex:
++            for s, x in zip(todo, ex.map(self._read, todo)):
++                self.cache[s] = x
++        nbytes = sum(self.cache[s].numel() * self.cache[s].element_size() for s in self.slide_ids)
++        npat = sum(len(self.cache[s]) for s in self.slide_ids)
++        if verbose:
++            print(f"[c16] cached {len(self.slide_ids)} bags, {npat:,} patches, {nbytes / 1e9:.1f} GB "
++                  f"({time.time() - t0:.0f} s)", flush=True)
++        return self
++
++    def __iter__(self):
++        for s in self.slide_ids:
++            yield s, self.get(s)
+diff --git a/utils/zeroshot_prompts.py b/utils/zeroshot_prompts.py
+index add4d47..7a38b2a 100644
+--- a/utils/zeroshot_prompts.py
++++ b/utils/zeroshot_prompts.py
+@@ -108,6 +108,15 @@ CLASSES = {
+         "malignant": ["malignant breast tumor", "breast carcinoma", "breast cancer",
+                       "ductal carcinoma in situ or invasive breast carcinoma"],
+     },
++    # CAMELYON16 whole slides (sentinel lymph nodes of breast cancer patients), binary. Keep the order normal, tumor:
++    # class 1 = tumor is the probability the binary ROC AUC scores. The normal class is described positively, with
++    # no negation ("lymph node without metastasis" embeds close to "lymph node metastasis" in most text encoders).
++    "camelyon16": {
++        "normal": ["normal lymph node", "normal lymph node tissue", "benign lymph node",
++                   "benign lymphoid tissue"],
++        "tumor":  ["metastatic breast carcinoma in a lymph node", "lymph node metastasis",
++                   "metastatic carcinoma", "breast cancer metastasis"],
++    },
+ }
+ 
+ 

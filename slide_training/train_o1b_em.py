@@ -48,7 +48,8 @@ Monitoring at round 0 (initial model) and after every round:
   validation sentences: NULL rate with the same rule, and AUC own-slide vs decoy-slide (best-patch score)
   against other-organ and same-organ decoys; Quilt val retrieval; patch zero-shot (BACH/CRC/MHIST/
   BreakHis) + ARCH; slide-level zero-shot on validation slides (eval_slide_zeroshot.py, CONCH MI-Zero protocol; on the
-  cache); with --bracs-features-dir also BRACS WSI zero-shot (3 / 7 classes, official test split; bracs_zs/).
+  cache); with --bracs-features-dir also BRACS WSI zero-shot (3 / 7 classes, official test split; bracs_zs/),
+  with --c16-features-dir (+ --c16-labels) CAMELYON16 zero-shot (normal / tumor, 399 slides by default; c16_zs/).
   Model selection (--select): quilt_val (default) = Quilt validation retrieval (mean recall; --pairs is loaded
   for it even with --quilt-weight 0); combined = mean(val AUC same-organ, Quilt val mean recall); val_auc; last.
   Validation splits only, never the benchmarks.
@@ -84,8 +85,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from eval_slide_zeroshot import flat as flat_slide_zs
-from eval_slide_zeroshot import (add_bracs_args, bracs_summary_columns, bracs_tasks_of, bracs_zero_shot, flat_bracs,
-                                 load_bracs, slide_zero_shot)
+from eval_slide_zeroshot import (WSI_PREFIXES, add_wsi_args, load_wsi_cohorts, slide_zero_shot, wsi_summary_columns,
+                                 wsi_zero_shot)
 
 import pathlib, sys  # noqa: E401  (shared modules live in ../utils)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "utils"))
@@ -554,7 +555,7 @@ def main():
     p.add_argument("--allow-cpu", action="store_true")
     p.add_argument("--runs-dir", default="runs_o1b")
     p.add_argument("--run-name", default=None)
-    add_bracs_args(p)
+    add_wsi_args(p)
     args = p.parse_args()
     if args.test_feats and not args.txt_model:
         raise SystemExit("--test-feats needs --txt-model")
@@ -716,8 +717,7 @@ def main():
     encoder = load_text_encoder(args.txt_model, device) if args.txt_model else None
     modes = [m.strip() for m in args.test_modes.split(",") if m.strip()]
     zs_ks = tuple(int(k) for k in args.slide_zs_ks.split(","))
-    bracs_tasks = bracs_tasks_of(args)
-    bracs = load_bracs(args) if encoder is not None and not args.no_slide_zs else None
+    cohorts = load_wsi_cohorts(args) if encoder is not None and not args.no_slide_zs else {}   # BRACS / CAMELYON16
     val_samplers = {m: DecoySampler(idx["val"], organs, m, args.n_decoys, args.seed + 1, bags.projects)
                     for m in ("other-organ", "same-organ", "same-organ-xproj")}
     same_mode = {"other-project": "same-organ-xproj", "any": "same-organ"}.get(args.same_decoys)
@@ -797,23 +797,17 @@ def main():
         names = [("val_auc_other", "val AUC other"), ("val_auc_same", "same"), ("val_auc_xproj", "other-project"), ("val_null_rate", "val NULL"),
                  ("quilt_val_mean_recall", "quilt val R"), ("zs_mean", "patch zs (mean of 7)"),
                  ("slide_zs_val_mean_top10", "slide zs (top10)"),
-                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7")]
+                 ("bracs_zs_3class_top10", "BRACS-3 zs (top10)"), ("bracs_zs_7class_top10", "BRACS-7"),
+                 ("c16_zs_tumor_top10_auc", "C16 AUC (top10)"), ("c16_zs_micro_top10_auc", "micro")]
         return prefix + "  " + "  ".join(f"{n} {row[k]:.4f}" for k, n in names if k in row)
 
-    def bracs_zs(tag):
-        """BRACS WSI zero-shot (CONCH protocol, eval_slide_zeroshot.py); monitoring only, never model selection."""
-        if bracs is None:
-            return {}
-        d = run_dir / "bracs_zs" / f"round{tag}"
-        d.mkdir(parents=True, exist_ok=True)
-        prompts = {}
-        res = bracs_zero_shot(model, encoder, bracs, zs_ks, d, bracs_tasks, prompts)
-        (d / "results.json").write_text(json.dumps(res, indent=2))
-        (d / "prompts.json").write_text(json.dumps(prompts, indent=1))
-        return flat_bracs(res)
+    def wsi_zs(tag):
+        """External WSI cohorts (BRACS, CAMELYON16) zero-shot, CONCH protocol (eval_slide_zeroshot.py); outputs in
+        bracs_zs/round<n>/, c16_zs/round<n>/; monitoring only, never model selection."""
+        return wsi_zero_shot(cohorts, model, encoder, zs_ks, run_dir, f"round{tag}") if cohorts else {}
 
     def evaluate_round(rnd):
-        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **bracs_zs(rnd)}
+        return {**val_stats(), **patch_eval(rnd), **slide_zs("val", rnd), **wsi_zs(rnd)}
 
     # ------------------------------------------------------------ round 0
     print("\nround 0 (initial model):", flush=True)
@@ -1007,7 +1001,7 @@ def main():
     ck = torch.load(run_dir / "model_best.pt", map_location=device)
     model.load_state_dict(ck["state_dict"])
     print(f"\nselected round {best_round} ({args.select}); final evaluation:", flush=True)
-    final = {**patch_eval("best"), **slide_zs("test", "best"), **bracs_zs("best")}
+    final = {**patch_eval("best"), **slide_zs("test", "best"), **wsi_zs("best")}
     (run_dir / "results.json").write_text(json.dumps(
         {"selected_round": best_round, "select": args.select, "val": ck["val"], "final": final,
          "train_time_s": round(time.time() - t_start)}, indent=2, default=float))
@@ -1029,10 +1023,10 @@ def main():
     patch_cols = patch_summary_cols(args.zs_all)
     slide_cols = [f"slide_zs_test_{t}_{'mean' if k == 0 else f'top{k}'}" for t in ("lung", "kidney", "brain",
                                                                                     "pancancer", "mean") for k in zs_ks]
-    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", "bracs_zs_", "quilt_val_i", "quilt_val_t"))]
+    base = [k for k in summary if not k.startswith(("zs_", "arch_", "slide_zs_", *WSI_PREFIXES, "quilt_val_i", "quilt_val_t"))]
     path = Path(args.runs_dir) / "summary_o1b.csv"
     append_summary(path, summary,
-                   base + patch_cols + slide_cols + bracs_summary_columns(zs_ks, False, bracs_tasks))
+                   base + patch_cols + slide_cols + wsi_summary_columns(args, zs_ks, False))
     print(f"saved run to {run_dir}")
 
 
