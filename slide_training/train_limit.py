@@ -32,6 +32,25 @@ spread and ignores the number of patches; 13k-17k patches per TCGA slide.)
 Ablation switches (paper Table 4 analogues): --negatives random, --no-weighting, --loss symmetric,
 --attn-score cos.
 
+Hospital-confounding switches (not in the paper; TCGA tissue source site = barcode characters 6-7):
+  --negatives site      every bag from ONE organ AND ONE tissue source site: the hospital can no longer tell the
+                        positive report from the negatives. (organ, site) groups with fewer than K training slides
+                        are not used (the count is printed).
+  --weight-space        what the negative weights w_ij = 1 - (cos(z_i, z_j) + 1) / 2 are computed from:
+      model     (default, the paper) the trained report embedding r = MLP(t)
+      frozen    the frozen report features t, centred on the training mean (control for 'residual')
+      residual  the same, with the hospital directions projected out: within each organ, the (site mean - organ
+                mean) vectors of the training reports (sites with >= --site-min slides, weighted by sqrt(n)) are
+                stacked and their top singular directions (--site-energy of the energy, at most --site-rank-max)
+                removed. The weights then follow report content, not hospital wording. A nearest-centroid probe
+                (hospital within organ, and project within organ as a content check) is printed before / after.
+  The training log also splits the mean negative weight into negatives with the same TCGA project as the positive
+  (neg_weight_same_project: likely false negatives, should be low) and with another project (neg_weight_other_project).
+  Every evaluation also reports, on the TCGA validation split, the share of top-1 report->slide retrieval errors
+  whose retrieved slide comes from the TRUE slide's hospital (val_err_same_site), and the share expected if errors
+  fell at random among the other slides of the same organ (val_err_same_site_chance). A ratio well above 1 means
+  the model matches reports to slides partly by hospital.
+
 Patch-level zero-shot and ARCH retrieval are evaluated before training (epoch 0 = the initial model,
 e.g. the Quilt projection) and after every epoch; they are monitoring only. Model selection: with --pairs,
 Quilt validation retrieval (--select quilt_val, the default then: held-out Quilt captions, measured with the
@@ -109,14 +128,16 @@ def organ_of(project):
 # ----------------------------------------------------------------------------- data
 class BagSampler(Sampler):
     """Yields, per step, the indices of `bags_per_step` bags of exactly K slides.
-    negatives="organ": every bag from one organ (LIMIT); "random": bags drawn across all organs.
+    negatives="organ": every bag from one organ (LIMIT); "site": from one (organ, site) group (groups prebuilt by
+    the caller); "random": bags drawn across all organs.
     Each epoch reshuffles; slides left over (organ size not a multiple of K) differ from epoch to epoch."""
 
     def __init__(self, groups, k, bags_per_step=1, negatives="organ", seed=0):
         self.k, self.bps, self.negatives, self.seed, self.epoch = k, bags_per_step, negatives, seed, 0
-        self.groups = {g: idx for g, idx in groups.items() if len(idx) >= k} if negatives == "organ" else \
+        grouped = negatives in ("organ", "site")
+        self.groups = {g: idx for g, idx in groups.items() if len(idx) >= k} if grouped else \
             {"all": [i for idx in groups.values() for i in idx]}
-        self.skipped = {g: len(idx) for g, idx in groups.items() if negatives == "organ" and len(idx) < k}
+        self.skipped = {g: len(idx) for g, idx in groups.items() if grouped and len(idx) < k}
 
     def _bags(self):
         rng = random.Random(self.seed + self.epoch)
@@ -199,7 +220,8 @@ class LimitModel(nn.Module):
 
 
 def limit_loss(s, r, weighting=True, direction="slide2report"):
-    """s [B, K, K] (slide i, report j), r [B, K, D] report embeddings. Weighted InfoNCE (Eq. 3-4)."""
+    """s [B, K, K] (slide i, report j), r [B, K, D] the embeddings the negative weights are computed from (the
+    trained report embedding in the paper; see --weight-space). Weighted InfoNCE (Eq. 3-4)."""
     B, K, _ = s.shape
     target = torch.arange(K, device=s.device).repeat(B)
     eye = torch.eye(K, dtype=torch.bool, device=s.device)
@@ -238,6 +260,92 @@ def negative_weights(r):
     w = 1.0 - (z @ z.transpose(1, 2) + 1.0) / 2.0
     off = w[:, ~torch.eye(w.shape[1], dtype=torch.bool, device=w.device)]
     return float(off.mean()), float(off.min())
+
+
+def site_of(barcode):
+    """TCGA tissue source site: barcode characters 6-7 (TCGA-XX-....)."""
+    return barcode[5:7] if str(barcode).startswith("TCGA-") else "unk"
+
+
+def hospital_directions(X, organs, sites, min_n=5, energy=0.9, rank_max=128):
+    """X [n, D] frozen report features (training split). Within each organ, the (site mean - organ mean) vectors of
+    sites with >= min_n slides, weighted by sqrt(n), are stacked; their top right-singular vectors (enough for
+    `energy` of the energy, at most rank_max) span the hospital directions. Returns (V [D, r], info)."""
+    X = np.asarray(X, dtype=np.float64)
+    rows, n_groups = [], 0
+    for o in sorted(set(organs)):
+        io = np.flatnonzero(np.asarray(organs) == o)
+        mu = X[io].mean(0)
+        for st in sorted(set(np.asarray(sites)[io])):
+            ig = io[np.asarray(sites)[io] == st]
+            if len(ig) >= min_n:
+                rows.append(np.sqrt(len(ig)) * (X[ig].mean(0) - mu))
+                n_groups += 1
+    if not rows:
+        return np.zeros((X.shape[1], 0)), {"groups": 0, "rank": 0}
+    M = np.stack(rows)
+    _, S, Vt = np.linalg.svd(M, full_matrices=False)
+    cum = np.cumsum(S ** 2) / np.sum(S ** 2)
+    r = int(min(rank_max, np.searchsorted(cum, energy) + 1, len(S)))
+    return Vt[:r].T, {"groups": n_groups, "rank": r, "energy": float(cum[r - 1])}
+
+
+def centroid_probe(Xtr, ytr, gtr, Xva, yva, gva, min_n=5):
+    """Nearest-centroid classification of y within each group g (e.g. site within organ), cosine on centred
+    features; balanced accuracy pooled over groups, and its chance level (mean of 1 / n_classes)."""
+    from collections import Counter
+    correct, total, chance = defaultdict(int), defaultdict(int), []
+    Xtr, Xva = np.asarray(Xtr, dtype=np.float64), np.asarray(Xva, dtype=np.float64)
+    for g in sorted(set(gtr)):
+        itr = [i for i, x in enumerate(gtr) if x == g]
+        cnt = Counter(ytr[i] for i in itr)
+        classes = sorted(c for c, n in cnt.items() if n >= min_n)
+        iva = [i for i, x in enumerate(gva) if x == g and yva[i] in classes]
+        if len(classes) < 2 or not iva:
+            continue
+        C = np.stack([Xtr[[i for i in itr if ytr[i] == c]].mean(0) for c in classes])
+        C /= np.linalg.norm(C, axis=1, keepdims=True) + 1e-12
+        Z = Xva[iva] / (np.linalg.norm(Xva[iva], axis=1, keepdims=True) + 1e-12)
+        pred = np.asarray(classes)[np.argmax(Z @ C.T, 1)]
+        for i, pr in zip(iva, pred):
+            total[(g, yva[i])] += 1
+            correct[(g, yva[i])] += int(pr == yva[i])
+        chance.append(1.0 / len(classes))
+    if not total:
+        return float("nan"), float("nan")
+    return float(np.mean([correct[k] / total[k] for k in total])), float(np.mean(chance))
+
+
+def same_site_errors(logits, sites, organs):
+    """Top-1 report->slide retrieval errors whose retrieved slide shares the true slide's site, and the share expected
+    if errors fell uniformly on the other slides of the same organ."""
+    pred = logits.argmax(1).numpy()
+    sites, organs = np.asarray(sites), np.asarray(organs)
+    err = np.flatnonzero(pred != np.arange(len(pred)))
+    if len(err) == 0:
+        return {}
+    same = float(np.mean(sites[pred[err]] == sites[err]))
+    exp = []
+    for i in err:
+        pool = np.flatnonzero((organs == organs[i]) & (np.arange(len(organs)) != i))
+        if len(pool):
+            exp.append(float(np.mean(sites[pool] == sites[i])))
+    same_organ = float(np.mean(organs[pred[err]] == organs[err]))
+    return {"err_same_site": same, "err_same_site_chance": float(np.mean(exp)) if exp else float("nan"),
+            "err_same_organ": same_organ, "n_err": int(len(err))}
+
+
+@torch.no_grad()
+def weights_by_project(z, proj_codes):
+    """Mean LIMIT negative weight for negatives with the SAME TCGA project as the positive and with a DIFFERENT one
+    (z [B, K, D] the weight embeddings, proj_codes [B, K] ints); nan when a bag has no such pair."""
+    zz = F.normalize(z.float(), dim=-1)
+    w = 1.0 - (zz @ zz.transpose(1, 2) + 1.0) / 2.0
+    off = ~torch.eye(w.shape[1], dtype=torch.bool, device=w.device)
+    same = (proj_codes[:, :, None] == proj_codes[:, None, :]) & off
+    diff = (proj_codes[:, :, None] != proj_codes[:, None, :]) & off
+    f = lambda m: float(w[m].mean()) if m.any() else float("nan")
+    return f(same), f(diff)
 
 
 @torch.no_grad()
@@ -310,7 +418,14 @@ def main():
     # bags / loss (LIMIT defaults)
     p.add_argument("--n-negatives", type=int, default=4, help="N negatives per bag, K = N + 1 (paper Sec. 4.5: 4)")
     p.add_argument("--bags-per-step", type=int, default=1, help="bags per optimisation step (paper: batch size 1)")
-    p.add_argument("--negatives", choices=["organ", "random"], default="organ", help="same-organ (LIMIT) or random bags")
+    p.add_argument("--negatives", choices=["organ", "site", "random"], default="organ",
+                   help="same-organ (LIMIT), same organ AND same tissue source site, or random bags")
+    p.add_argument("--weight-space", choices=["model", "frozen", "residual"], default="model",
+                   help="negative weights from the trained report embedding (paper), the centred frozen report "
+                        "features, or the same with the hospital directions removed (see the docstring)")
+    p.add_argument("--site-min", type=int, default=5, help="residual: min training slides for a site to define a direction")
+    p.add_argument("--site-energy", type=float, default=0.9, help="residual: share of the between-site energy removed")
+    p.add_argument("--site-rank-max", type=int, default=128, help="residual: at most this many directions removed")
     p.add_argument("--no-weighting", action="store_true", help="plain InfoNCE (ablation)")
     p.add_argument("--loss", choices=["slide2report", "symmetric"], default="slide2report")
     p.add_argument("--attn-temperature", default="auto",
@@ -385,13 +500,66 @@ def main():
     test = TCGABags(args.features_dir, txt_all, "test", **kw)
     del txt_all
     img_dim, txt_dim = train.img_dim, train.txt_dim
+    tr_organs = [organ_of(p_) for p_ in train.projects]
+    tr_sites = [site_of(b) for b in train.barcodes]
     groups = defaultdict(list)
-    for i, proj in enumerate(train.projects):
-        groups[organ_of(proj)].append(i)
+    for i, o in enumerate(tr_organs):
+        groups[f"{o}|{tr_sites[i]}" if args.negatives == "site" else o].append(i)
     K = args.n_negatives + 1
     sampler = BagSampler(groups, K, args.bags_per_step, args.negatives, args.seed)
     if sampler.skipped:
-        print(f"organs with fewer than K={K} training slides (not used): {sampler.skipped}")
+        n_skip = sum(sampler.skipped.values())
+        what = "(organ, site) groups" if args.negatives == "site" else "organs"
+        print(f"{what} with fewer than K={K} training slides (not used): {len(sampler.skipped)} groups, "
+              f"{n_skip:,} slides ({100 * n_skip / max(1, len(train)):.1f}% of training)"
+              + ("" if args.negatives == "site" else f": {sampler.skipped}"), flush=True)
+    if args.negatives == "site":
+        print(f"site bags: {len(sampler.groups)} (organ, site) groups with >= {K} training slides, "
+              f"{sum(len(v) for v in sampler.groups.values()):,} slides usable", flush=True)
+
+    # negative-weight space
+    W_mean = W_proj = None
+    site_info = {}
+    if args.weight_space != "model" and not args.no_weighting:
+        Xtr = train.txt.numpy()
+        W_mean = torch.tensor(Xtr.mean(0), dtype=torch.float32)
+        if args.weight_space == "residual":
+            V, site_info = hospital_directions(Xtr - Xtr.mean(0), tr_organs, tr_sites, args.site_min,
+                                               args.site_energy, args.site_rank_max)
+            W_proj = torch.eye(Xtr.shape[1]) - torch.tensor(V @ V.T, dtype=torch.float32)
+            print(f"hospital directions: {site_info['rank']} removed (of {Xtr.shape[1]}), from {site_info['groups']} "
+                  f"(organ, site) groups, {site_info.get('energy', 0):.2f} of the between-site energy", flush=True)
+        va_organs = [organ_of(p_) for p_ in val.projects]
+        va_sites = [site_of(b) for b in val.barcodes]
+        Xva = val.txt.numpy()
+
+        def tf(X):
+            Z = torch.tensor(X, dtype=torch.float32) - W_mean
+            return (Z @ W_proj if W_proj is not None else Z).numpy()
+
+        tr_proj = [str(p_).replace("TCGA-", "") for p_ in train.projects]
+        va_proj = [str(p_).replace("TCGA-", "") for p_ in val.projects]
+        for label, X1, X2 in (("centred frozen", Xtr - Xtr.mean(0), Xva - Xtr.mean(0)),
+                              *((("hospital removed", tf(Xtr), tf(Xva)),) if W_proj is not None else ())):
+            hs, hc = centroid_probe(X1, tr_sites, tr_organs, X2, va_sites, va_organs, args.site_min)
+            ps, pc = centroid_probe(X1, tr_proj, tr_organs, X2, va_proj, va_organs, args.site_min)
+            site_info[f"probe_site_{label.split()[0]}"], site_info[f"probe_project_{label.split()[0]}"] = hs, ps
+            print(f"  nearest-centroid probe on validation reports ({label}): hospital within organ {hs:.3f} "
+                  f"(chance {hc:.3f})  |  project within organ {ps:.3f} (chance {pc:.3f})", flush=True)
+        W_mean = W_mean.to(device)
+        W_proj = W_proj.to(device) if W_proj is not None else None
+    va_sites_all = [site_of(b) for b in val.barcodes]
+    va_organs_all = [organ_of(p_) for p_ in val.projects]
+
+    proj_index = {p_: k for k, p_ in enumerate(sorted(set(train.projects)))}
+    tr_proj_code = torch.tensor([proj_index[p_] for p_ in train.projects])
+
+    def weight_inputs(r, txt):
+        """Embeddings the negative weights are computed from (see --weight-space)."""
+        if args.weight_space == "model" or W_mean is None:
+            return r
+        z = txt.float() - W_mean
+        return z @ W_proj if W_proj is not None else z
     print(f"slides  train {len(train):,}  val {len(val):,}  test {len(test):,}  |  organs "
           f"{len(groups)}  ({', '.join(f'{g} {len(v)}' for g, v in sorted(groups.items(), key=lambda x: -len(x[1])))})",
           flush=True)
@@ -443,12 +611,13 @@ def main():
 
     config = {"args": vars(args), "model": cfg, "n_trainable_params": n_params, "K": K,
               "data": {"n_train": len(train), "n_val": len(val), "n_test": len(test), "txt_model": train.txt_model,
-                       "organs": {g: len(v) for g, v in groups.items()}, "steps_per_epoch": steps_per_epoch},
+                       "groups": {g: len(v) for g, v in groups.items()}, "steps_per_epoch": steps_per_epoch,
+                       "negatives": args.negatives, "weight_space": args.weight_space, "site_info": site_info},
               "env": {"torch": torch.__version__, "python": platform.python_version(),
                       "gpu": torch.cuda.get_device_name() if device == "cuda" else None,
                       "slurm_job_id": os.environ.get("SLURM_JOB_ID"), "start": datetime.now().isoformat()}}
     (run_dir / "config.json").write_text(json.dumps(config, indent=2, default=str))
-    print(f"params {n_params:,}  K {K} ({args.negatives} negatives)  steps/epoch {steps_per_epoch}  "
+    print(f"params {n_params:,}  K {K} ({args.negatives} negatives, weights from {args.weight_space})  steps/epoch {steps_per_epoch}  "
           f"lr {args.lr}  tau_attn {cfg['attn_temperature']:.4g} ({args.attn_score})  tau_nce {args.nce_temperature}  "
           f"loss {args.loss}{'' if args.no_weighting else ' weighted'}", flush=True)
 
@@ -489,6 +658,11 @@ def main():
         with torch.no_grad():
             r = retrieval_metrics(pm, *quilt_val)
         return {f"quilt_val_{k}": v for k, v in r.items()}
+
+    def val_eval():
+        m, logits = evaluate(model, val, device, args.num_workers, return_logits=True)
+        m.update({f"val_{k}": v for k, v in same_site_errors(logits, va_sites_all, va_organs_all).items()})
+        return m
 
     def score(row):
         if args.select == "quilt_val":
@@ -547,15 +721,16 @@ def main():
             w.writerows(log_rows)
 
     def summarise(prefix, row):
-        keys = ["t2i_R@1", "i2t_R@1", "mean_recall", "quilt_val_mean_recall", "zs_mean", "bracs_zs_7class_top10",
-                "bracs_zs_7class_limit", "c16_zs_tumor_top10_auc", "c16_zs_tumor_limit_auc"]
+        keys = ["t2i_R@1", "i2t_R@1", "mean_recall", "val_err_same_site", "val_err_same_site_chance",
+                "quilt_val_mean_recall", "zs_mean", "bracs_zs_7class_top10", "bracs_zs_7class_limit",
+                "c16_zs_tumor_top10_auc", "c16_zs_tumor_limit_auc"]
         return prefix + "  " + "  ".join(f"{k} {row[k]:.4f}" for k in keys if k in row)
 
     # ------------------------------------------------------------ epoch 0 = initial model
     best, best_epoch = -1.0, 0
     if not args.no_eval_epoch0:
         print("\nepoch 0 (initial model):", flush=True)
-        row = {"epoch": 0, **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(0), **wsi_eval(0)}
+        row = {"epoch": 0, **val_eval(), **quilt_val_metrics(), **patch_eval(0), **wsi_eval(0)}
         write_log(row)
         print(summarise("epoch   0", row), flush=True)
         if args.select != "last":
@@ -567,7 +742,8 @@ def main():
     for epoch in range(1, args.epochs + 1):
         model.train()
         losses, wmeans, t_data, t_ep, t_last = [], [], 0.0, time.time(), time.time()
-        for patches, mask, txt, _ in dl:
+        wsame, wdiff = [], []
+        for patches, mask, txt, idx in dl:
             t_data += time.time() - t_last
             B = patches.shape[0] // K
             patches = patches.to(device, non_blocking=True).view(B, K, *patches.shape[1:])
@@ -578,15 +754,20 @@ def main():
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
                 r = model.encode_text(txt)
                 s, a = model.bag_logits(r, patches, mask)
-                loss = limit_loss(s.float(), r, weighting=not args.no_weighting, direction=args.loss)
+                wz = weight_inputs(r, txt)
+                loss = limit_loss(s.float(), wz, weighting=not args.no_weighting, direction=args.loss)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             if args.grad_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             opt.step()
             losses.append(loss.item())
-            wmean, wmin = negative_weights(r)
+            wmean, wmin = negative_weights(wz)
             wmeans.append(wmean)
+            if not args.no_weighting:
+                ws_, wd_ = weights_by_project(wz, tr_proj_code[idx].view(B, K).to(wz.device))
+                wsame.append(ws_)
+                wdiff.append(wd_)
             if step == 0 and not args.no_weighting and wmean < 0.1:
                 print(f"  WARNING: mean negative weight {wmean:.3f}: the report embeddings in a bag are nearly "
                       f"collinear (cos ~ {1 - 2 * wmean:.2f}), so the weighting almost removes the negatives and "
@@ -598,14 +779,18 @@ def main():
                 eff, top1, n_p = attention_stats(a, mask)
                 el = t_last - t_ep
                 print(f"  epoch {epoch} step {i_ep}/{steps_per_epoch}  loss {np.mean(losses[-args.log_every:]):.4f}  "
-                      f"attn: {eff:.0f} eff. patches of {n_p:.0f}, top-1 {top1:.3f}  neg w {np.mean(wmeans[-args.log_every:]):.3f}  "
+                      f"attn: {eff:.0f} eff. patches of {n_p:.0f}, top-1 {top1:.3f}  neg w {np.mean(wmeans[-args.log_every:]):.3f} "
+                      f"(same project {np.nanmean(wsame[-args.log_every:]) if wsame else float('nan'):.3f}, "
+                      f"other {np.nanmean(wdiff[-args.log_every:]) if wdiff else float('nan'):.3f})  "
                       f"{el / i_ep:.2f}s/step ({100 * t_data / max(el, 1e-9):.0f}% data)  "
                       f"ETA {(steps_per_epoch - i_ep) * el / i_ep / 60:.0f} min", flush=True)
 
         row = {"epoch": epoch, "loss": float(np.mean(losses)), "neg_weight_mean": float(np.mean(wmeans)),
+               "neg_weight_same_project": float(np.nanmean(wsame)) if wsame and not np.all(np.isnan(wsame)) else float("nan"),
+               "neg_weight_other_project": float(np.nanmean(wdiff)) if wdiff and not np.all(np.isnan(wdiff)) else float("nan"),
                "lr": opt.param_groups[0]["lr"],
                "epoch_s": round(time.time() - t_ep), "data_wait_s": round(t_data),
-               **evaluate(model, val, device, args.num_workers), **quilt_val_metrics(), **patch_eval(epoch), **wsi_eval(epoch)}
+               **val_eval(), **quilt_val_metrics(), **patch_eval(epoch), **wsi_eval(epoch)}
         write_log(row)
         print(summarise(f"epoch {epoch:3d}  loss {row['loss']:.4f}  time {row['epoch_s']}s", row), flush=True)
         if args.select == "last" or score(row) > best:
@@ -629,7 +814,11 @@ def main():
          "patch_eval": final_patch, **wsi_by_cohort(final_wsi), "train_time_s": round(time.time() - t0)}, indent=2, default=float))
 
     summary = {"run": run_dir.name, "init_txt_from": Path(args.init_txt_from).parent.name if args.init_txt_from else "",
-               "negatives": args.negatives, "K": K, "weighted": not args.no_weighting, "loss": args.loss,
+               "negatives": args.negatives, "weight_space": args.weight_space, "K": K,
+               "weighted": not args.no_weighting, "loss": args.loss,
+               "sites_removed": site_info.get("rank", ""),
+               **({k: round(ck["val"][k], 4) for k in ("val_err_same_site", "val_err_same_site_chance")
+                   if k in ck["val"]}),
                "attn_score": args.attn_score, "tau_attn": round(cfg["attn_temperature"], 5), "lr": args.lr,
                "epochs": args.epochs, "bags_per_step": args.bags_per_step, "seed": args.seed,
                "select": args.select, "selected_epoch": best_epoch,

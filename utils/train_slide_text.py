@@ -97,8 +97,9 @@ def recall_from_logits(logits, ks=(1, 5, 10)):
 
 
 @torch.no_grad()
-def evaluate(model, ds, device, num_workers, txt_chunk=1024, amp=torch.bfloat16):
-    """Full pairwise retrieval on a split: every report vs every slide (all patches of each slide)."""
+def evaluate(model, ds, device, num_workers, txt_chunk=1024, amp=torch.bfloat16, return_logits=False):
+    """Full pairwise retrieval on a split: every report vs every slide (all patches of each slide).
+    return_logits=True: (metrics, logits [report, slide]) instead of metrics."""
     model.eval()
     if len(ds) < 2:
         return {}
@@ -120,7 +121,7 @@ def evaluate(model, ds, device, num_workers, txt_chunk=1024, amp=torch.bfloat16)
                 logits[a:a + txt_chunk, idx[0]] = torch.einsum("td,tsd->ts", z_t.float(),
                                                                s.float().expand(len(t), -1, -1))[:, 0].cpu()
     ds.max_patches = max_p
-    return recall_from_logits(logits)
+    return (recall_from_logits(logits), logits) if return_logits else recall_from_logits(logits)
 
 
 def main():
